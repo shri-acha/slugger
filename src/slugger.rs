@@ -22,29 +22,22 @@ pub struct Curve {
 
 /// A glyph entry stores the glyph data loaded from the ttf_parser
 pub struct GlyphEntry {
-    /// unique identifier to glyph 
-    pub glyph_id: u16,
-    /// width to advance to another glyph 
-    pub advance_width: f32,
     /// bounding box
     /// [x_min, y_min, x_max, y_max] in normalized em units
     pub bounds: [f32; 4],
+
     /// index that identifies the start of the band 
     pub band_start: u32,
     /// total number of bands
     pub band_count: u16,
+    /// unique identifier to glyph 
+    pub glyph_id: u16,
+    /// width to advance to another glyph 
+    pub advance_width: f32,
 }
 
-pub enum BandAxis {
-    Horizontal,
-    Vertical,
-}
 
 pub struct Band {
-
-    /// a band may be vertical or horizontal on the basis of `axis` discriminator
-    pub axis: BandAxis,
-
     /// starting terminal of the band
     pub max: f32,
     /// ending terminal of the band
