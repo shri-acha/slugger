@@ -1,0 +1,7 @@
+[package]
+name = "slugger-core"
+description = "Format- and renderer-agnostic traits for a Slug glyph cache"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

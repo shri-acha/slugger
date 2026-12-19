@@ -1,0 +1,9 @@
+[package]
+name = "slugger-slug"
+description = "GlyphCache that stores outlines in a Slug-style curve/band atlas"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+slugger-core.workspace = true
+packed_struct.workspace = true
