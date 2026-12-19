@@ -1,1 +1,2 @@
-mod slugger;
+pub mod builder;
+pub mod slugger;
