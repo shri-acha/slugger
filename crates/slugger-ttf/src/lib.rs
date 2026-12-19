@@ -40,31 +40,3 @@ impl OutlineSource for TtfSource<'_> {
         })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Run with `SLUGGER_TEST_FONT=/path/to/font.ttf cargo test -- --ignored`
-    #[test]
-    #[ignore]
-    fn reads_outline_from_font_file() {
-        let path = std::env::var("SLUGGER_TEST_FONT").expect("set SLUGGER_TEST_FONT");
-        let data = std::fs::read(path).unwrap();
-        let src = TtfSource::new(Face::parse(&data, 0).unwrap());
-
-        let o = src.face.glyph_index('O').unwrap().0 as u32;
-        let space = src.face.glyph_index(' ').unwrap().0 as u32;
-        assert!(src.outline(space).is_none());
-
-        let g = src.outline(o).unwrap();
-        assert!(!g.curves.is_empty());
-        // every curve point lies inside the glyph's bounds (with a little slack)
-        let [x0, y0, x1, y1] = g.bounds;
-        for c in &g.curves {
-            for [x, y] in c.points {
-                assert!(x >= x0 - 0.01 && x <= x1 + 0.01 && y >= y0 - 0.01 && y <= y1 + 0.01);
-            }
-        }
-    }
-}

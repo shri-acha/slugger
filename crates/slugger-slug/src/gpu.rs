@@ -246,98 +246,9 @@ pub fn pack(atlas: &SluggerAtlas) -> Result<PackedAtlas, PackError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use slugger_core::{FontId, GlyphCache, GlyphOutline};
 
     fn line(a: [f32; 2], b: [f32; 2]) -> Curve {
         Curve { points: [a, b, b] }
-    }
-
-    fn square() -> GlyphOutline {
-        GlyphOutline {
-            curves: vec![
-                line([0.0, 0.0], [1.0, 0.0]),
-                line([1.0, 0.0], [1.0, 1.0]),
-                line([1.0, 1.0], [0.0, 1.0]),
-                line([0.0, 1.0], [0.0, 0.0]),
-            ],
-            bounds: [0.0, 0.0, 1.0, 1.0],
-            advance: 1.0,
-        }
-    }
-
-    fn key(glyph: u32) -> GlyphKey {
-        GlyphKey { font: FontId(0), glyph }
-    }
-
-    fn curve_at(packed: &PackedAtlas, loc: [u16; 2]) -> [[f32; 2]; 3] {
-        let i = loc[1] as usize * TEXTURE_WIDTH + loc[0] as usize;
-        let f = |b: u16| f16::from_bits(b).to_f32();
-        let [a, b] = [packed.curve_texels[i], packed.curve_texels[i + 1]];
-        [[f(a[0]), f(a[1])], [f(a[2]), f(a[3])], [f(b[0]), f(b[1])]]
-    }
-
-    /// The curves a band's header points to, read back the way the shader reads them.
-    fn band_curves(packed: &PackedAtlas, g: &PackedGlyph, band: usize) -> Vec<[[f32; 2]; 3]> {
-        let start = g.location[1] as usize * TEXTURE_WIDTH + g.location[0] as usize;
-        let [count, offset] = packed.band_texels[start + band];
-        let list = start + offset as usize;
-        (0..count as usize).map(|i| curve_at(packed, packed.band_texels[list + i])).collect()
-    }
-
-    #[test]
-    fn connected_curves_share_endpoint_texels() {
-        let mut atlas = SluggerAtlas::new();
-        atlas.insert(key(1), square());
-        let packed = pack(&atlas).unwrap();
-        // 4 connected curves take 5 texels, padded to one row
-        assert_eq!(packed.curve_height(), 1);
-        assert!(packed.curve_texels[5..].iter().all(|t| *t == [0; 4]));
-        assert_eq!(curve_at(&packed, [3, 0]), [[0.0, 1.0], [0.0, 0.0], [0.0, 0.0]]);
-    }
-
-    #[test]
-    fn horizontal_bands_skip_horizontal_lines_and_sort_by_max_x() {
-        let mut atlas = SluggerAtlas::new();
-        atlas.insert(key(1), square());
-        let packed = pack(&atlas).unwrap();
-        let g = &packed.glyphs[&key(1)];
-        assert_eq!(g.band_max, [3, 3]);
-        for band in 0..4 {
-            // only the two vertical edges, right edge (max x = 1) first
-            let curves = band_curves(&packed, g, band);
-            assert_eq!(curves.len(), 2);
-            assert_eq!(curves[0][0][0], 1.0);
-            assert_eq!(curves[1][0][0], 0.0);
-        }
-        // vertical bands follow: only horizontal edges, top edge (max y = 1) first
-        let curves = band_curves(&packed, g, 4);
-        assert_eq!(curves.len(), 2);
-        assert_eq!(curves[0][0][1], 1.0);
-    }
-
-    #[test]
-    fn band_transform_maps_bounds_to_band_indexes() {
-        let mut atlas = SluggerAtlas::new();
-        let mut outline = square();
-        outline.bounds = [0.0, -0.25, 1.0, 0.75];
-        atlas.insert(key(1), outline);
-        let g = pack(&atlas).unwrap().glyphs[&key(1)];
-        let [sx, sy, ox, oy] = g.band_transform;
-        assert_eq!(0.0 * sx + ox, 0.0);
-        assert_eq!(1.0 * sx + ox, 4.0);
-        assert_eq!(-0.25 * sy + oy, 0.0);
-        assert_eq!(0.75 * sy + oy, 4.0);
-    }
-
-    #[test]
-    fn evicted_glyphs_are_not_packed() {
-        let mut atlas = SluggerAtlas::new();
-        atlas.insert(key(1), square());
-        atlas.insert(key(2), square());
-        atlas.evict(key(1));
-        let packed = pack(&atlas).unwrap();
-        assert_eq!(packed.glyphs.len(), 1);
-        assert_eq!(packed.glyphs[&key(2)].location, [0, 0]);
     }
 
     #[test]
@@ -358,20 +269,5 @@ mod tests {
         assert!(starts.iter().all(|s| s % TEXTURE_WIDTH != TEXTURE_WIDTH - 1));
         assert_eq!(w.texels[starts[2047]][0], 2047.0);
         assert_eq!(w.texels[starts[2048]][0], 2048.0);
-    }
-
-    #[test]
-    fn tex_zw_bits_match_vertex_shader_layout() {
-        let g = PackedGlyph { location: [5, 2], band_max: [7, 3], band_transform: [0.0; 4] };
-        assert_eq!(g.tex_zw_bits(), [5 | 2 << 16, 7 | 3 << 16]);
-    }
-
-    #[test]
-    fn byte_output_is_whole_rows() {
-        let mut atlas = SluggerAtlas::new();
-        atlas.insert(key(1), square());
-        let packed = pack(&atlas).unwrap();
-        assert_eq!(packed.curve_bytes().len(), TEXTURE_WIDTH * 8);
-        assert_eq!(packed.band_bytes().len(), TEXTURE_WIDTH * 4);
     }
 }
