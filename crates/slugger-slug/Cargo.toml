@@ -6,4 +6,4 @@ edition.workspace = true
 
 [dependencies]
 slugger-core.workspace = true
-packed_struct.workspace = true
+half.workspace = true

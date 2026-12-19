@@ -62,7 +62,7 @@ pub struct SluggerAtlas {
     ///curves
     pub curves: Vec<Curve>,
     /// live glyphs: key -> index into `glyphs`
-    index: HashMap<GlyphKey, u32>,
+    pub(crate) index: HashMap<GlyphKey, u32>,
 }
 
 impl SluggerAtlas {

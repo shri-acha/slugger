@@ -9,4 +9,4 @@ edition = "2024"
 [workspace.dependencies]
 slugger-core = { path = "crates/slugger-core" }
 ttf-parser = "0.25.1"
-packed_struct = "0.10.1"
+half = "2"
