@@ -7,3 +7,15 @@ edition.workspace = true
 [dependencies]
 slugger-core.workspace = true
 half.workspace = true
+
+[dev-dependencies]
+criterion = "0.8.2"
+slugger-ttf = { path = "../slugger-ttf" }
+
+[[bench]]
+name = "cache"
+harness = false
+
+[[bench]]
+name = "pack"
+harness = false
