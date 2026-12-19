@@ -1,0 +1,9 @@
+[package]
+name = "slugger-ttf"
+description = "OutlineSource for TrueType/OpenType fonts via ttf-parser"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+slugger-core.workspace = true
+ttf-parser.workspace = true

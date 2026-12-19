@@ -1,13 +1,13 @@
 use ttf_parser::OutlineBuilder;
 
-use crate::slugger::Curve;
+use slugger_core::Curve;
 
 /// Collects a glyph outline as quadratic Bézier curves in em units.
 ///
 /// Lines are stored as `{p1, p2, p2}` (the encoding the Slug README recommends).
 /// Cubic curves are split once at t = 0.5 and each half is approximated by one
 /// quadratic.
-pub struct Bob {
+pub(crate) struct Bob {
     /// multiplier from font units to em units (`1 / units_per_em`)
     scale: f32,
     start: [f32; 2],
