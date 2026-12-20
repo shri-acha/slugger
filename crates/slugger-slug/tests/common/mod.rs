@@ -1,6 +1,7 @@
 //! Fixtures shared by the slugger-slug integration tests.
 #![allow(dead_code)]
 
+pub mod check;
 pub mod fonts;
 pub mod shapes;
 pub mod slug_cpu;

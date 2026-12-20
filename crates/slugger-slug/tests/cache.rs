@@ -56,13 +56,15 @@ fn evict_removes_key_and_reports_whether_it_was_cached() {
 }
 
 #[test]
-fn reload_after_evict_gets_a_new_handle() {
+fn reload_after_evict_reuses_the_slot_with_a_new_serial() {
     let mut atlas = SluggerAtlas::new();
     let src = shapes::SynthSource { curves_per_glyph: 6, ..Default::default() };
     let first = atlas.get_or_load(key(0, 1), &src).unwrap();
+    let serial = atlas.entry(first).serial;
     atlas.evict(key(0, 1));
     let second = atlas.get_or_load(key(0, 1), &src).unwrap();
-    assert_ne!(first, second);
+    assert_eq!(first, second);
+    assert_ne!(atlas.entry(second).serial, serial);
     assert_eq!(src.loads.get(), 2);
 }
 
