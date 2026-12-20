@@ -4,37 +4,9 @@
 
 mod common;
 
-use common::{key, shapes, slug_cpu, winding};
-use slugger_core::{GlyphCache, GlyphOutline};
-use slugger_slug::{PackedAtlas, SluggerAtlas, pack};
-
-const PPEM: f32 = 64.0;
-
-/// Checks pixels at least 2 px from any edge: full coverage inside, none outside.
-/// Returns how many pixels were checked.
-fn check_glyph(p: &PackedAtlas, k: slugger_core::GlyphKey, outline: &GlyphOutline, label: &str) -> usize {
-    let g = p.glyphs[&k];
-    let [x0, y0, x1, y1] = outline.bounds;
-    let pad = 0.1;
-    let steps = 32;
-    let mut checked = 0;
-    for j in 0..steps {
-        for i in 0..steps {
-            // odd offsets keep samples off vertices and band edges
-            let x = x0 - pad + (x1 - x0 + 2.0 * pad) * (i as f32 + 0.37) / steps as f32;
-            let y = y0 - pad + (y1 - y0 + 2.0 * pad) * (j as f32 + 0.61) / steps as f32;
-            if winding::distance(&outline.curves, [x, y]) < 2.0 / PPEM {
-                continue;
-            }
-            let inside = winding::winding(&outline.curves, [x, y]) != 0;
-            let c = slug_cpu::coverage(p, &g, [x, y], PPEM);
-            let want = if inside { 1.0 } else { 0.0 };
-            assert!((c - want).abs() < 0.02, "{label}: coverage {c} at ({x}, {y}), inside = {inside}");
-            checked += 1;
-        }
-    }
-    checked
-}
+use common::{check::check_glyph, key, shapes};
+use slugger_core::GlyphCache;
+use slugger_slug::{SluggerAtlas, pack};
 
 #[test]
 fn synthetic_shapes_render_correctly() {

@@ -11,13 +11,17 @@
 //!   curve-texture locations, sorted by descending max x (horizontal bands) or
 //!   max y (vertical bands).
 //!
-//! Only live glyphs are packed, so evicted glyphs drop out on the next `pack`.
+//! Only live glyphs are packed. A [`Packer`] keeps the textures up to date as
+//! glyphs come and go, repacking only what changed.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use half::f16;
 use slugger_core::{Curve, GlyphKey};
 
+use slugger_core::GlyphCache;
+
+use crate::alloc::RowAlloc;
 use crate::atlas::{GlyphEntry, SluggerAtlas};
 
 /// Width of both textures, fixed by the shaders.
@@ -163,12 +167,10 @@ fn band_scale_offset(lo: f32, hi: f32, n: usize) -> (f32, f32) {
     }
 }
 
-fn pack_glyph(
-    entry: &GlyphEntry,
-    curves: &[Curve],
-    curve_locs: &[[u16; 2]],
-    bands: &mut Vec<[u16; 2]>,
-) -> Result<PackedGlyph, PackError> {
+/// One glyph's band data, laid out from column 0: header texels, then the
+/// curve lists. Offsets are relative to the block start, so a block of at most
+/// one row can go anywhere inside a row.
+fn band_block(entry: &GlyphEntry, curves: &[Curve], curve_locs: &[[u16; 2]]) -> Result<(Vec<[u16; 2]>, PackedGlyph), PackError> {
     let [x0, y0, x1, y1] = entry.bounds;
     let n = curves.len().clamp(1, MAX_BANDS_PER_AXIS);
     let lists: Vec<Vec<usize>> = band_lists(curves, y0, y1, n, 1)
@@ -176,14 +178,7 @@ fn pack_glyph(
         .chain(band_lists(curves, x0, x1, n, 0))
         .collect();
 
-    // header texels must all sit in the glyph's row
-    let header_len = lists.len();
-    if bands.len() % TEXTURE_WIDTH + header_len > TEXTURE_WIDTH {
-        bands.resize(pad_to_row(bands.len()), [0; 2]);
-    }
-    let glyph_start = bands.len();
-    bands.resize(glyph_start + header_len, [0; 2]);
-
+    let mut block = vec![[0u16; 2]; lists.len()];
     for (h, list) in lists.iter().enumerate() {
         if list.is_empty() {
             continue;
@@ -192,55 +187,170 @@ fn pack_glyph(
             return Err(PackError::TooLarge);
         }
         // each curve list must sit in one row
-        if bands.len() % TEXTURE_WIDTH + list.len() > TEXTURE_WIDTH {
-            bands.resize(pad_to_row(bands.len()), [0; 2]);
+        if block.len() % TEXTURE_WIDTH + list.len() > TEXTURE_WIDTH {
+            block.resize(pad_to_row(block.len()), [0; 2]);
         }
-        let offset = u16::try_from(bands.len() - glyph_start).map_err(|_| PackError::TooLarge)?;
-        bands[glyph_start + h] = [list.len() as u16, offset];
-        bands.extend(list.iter().map(|&c| curve_locs[c]));
+        let offset = u16::try_from(block.len()).map_err(|_| PackError::TooLarge)?;
+        block[h] = [list.len() as u16, offset];
+        block.extend(list.iter().map(|&c| curve_locs[c]));
     }
 
     let (sx, ox) = band_scale_offset(x0, x1, n);
     let (sy, oy) = band_scale_offset(y0, y1, n);
-    Ok(PackedGlyph {
-        location: texel_xy(glyph_start)?,
+    let glyph = PackedGlyph {
+        location: [0, 0],
         band_max: [(n - 1) as u8, (n - 1) as u8],
         band_transform: [sx, sy, ox, oy],
-    })
+    };
+    Ok((block, glyph))
 }
 
-/// Packs every live glyph of `atlas` into fresh texture data.
-pub fn pack(atlas: &SluggerAtlas) -> Result<PackedAtlas, PackError> {
-    let mut live: Vec<(GlyphKey, u32)> = atlas.index.iter().map(|(k, h)| (*k, *h)).collect();
-    live.sort_by_key(|&(_, h)| h);
+/// Where a packed glyph's data sits in the two textures.
+struct Placed {
+    serial: u64,
+    curves: (usize, usize),
+    bands: (usize, usize),
+}
 
-    let mut curve_writer = CurveWriter::default();
-    let mut band_texels = Vec::new();
-    let mut glyphs = HashMap::new();
+/// Rows of the textures that a `Packer::sync` changed. Upload these rows; if
+/// the height grew, the textures need reallocating first.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PackUpdate {
+    pub curve_rows: Vec<usize>,
+    pub band_rows: Vec<usize>,
+    pub grew: bool,
+}
 
-    for (key, handle) in live {
-        let entry = atlas.entry(handle);
-        let start = entry.curve_start as usize;
-        let curves = &atlas.curves[start..start + entry.curve_count as usize];
+impl PackUpdate {
+    pub fn is_empty(&self) -> bool {
+        self.curve_rows.is_empty() && self.band_rows.is_empty()
+    }
+}
 
-        curve_writer.last_end = None;
-        let curve_locs = curves
-            .iter()
-            .map(|c| texel_xy(curve_writer.push(c)))
-            .collect::<Result<Vec<_>, _>>()?;
-        glyphs.insert(key, pack_glyph(entry, curves, &curve_locs, &mut band_texels)?);
+/// Keeps a `PackedAtlas` in step with a `SluggerAtlas`, packing only glyphs
+/// that were added or replaced and reusing the texture space of evicted ones.
+/// The textures never shrink.
+pub struct Packer {
+    packed: PackedAtlas,
+    curve_alloc: RowAlloc,
+    band_alloc: RowAlloc,
+    placed: HashMap<GlyphKey, Placed>,
+}
+
+impl Default for Packer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn rows_of(start: usize, len: usize, rows: &mut BTreeSet<usize>) {
+    if len > 0 {
+        rows.extend(start / TEXTURE_WIDTH..=(start + len - 1) / TEXTURE_WIDTH);
+    }
+}
+
+impl Packer {
+    pub fn new() -> Self {
+        Self {
+            packed: PackedAtlas { curve_texels: Vec::new(), band_texels: Vec::new(), glyphs: HashMap::new() },
+            curve_alloc: RowAlloc::new(TEXTURE_WIDTH),
+            band_alloc: RowAlloc::new(TEXTURE_WIDTH),
+            placed: HashMap::new(),
+        }
     }
 
-    let mut curve_texels: Vec<[u16; 4]> = curve_writer
-        .texels
-        .iter()
-        .map(|t| t.map(|v| f16::from_f32(v).to_bits()))
-        .collect();
-    curve_texels.resize(pad_to_row(curve_texels.len()), [0; 4]);
-    band_texels.resize(pad_to_row(band_texels.len()), [0; 2]);
-    texel_xy(curve_texels.len().max(band_texels.len()).saturating_sub(1))?;
+    pub fn packed(&self) -> &PackedAtlas {
+        &self.packed
+    }
 
-    Ok(PackedAtlas { curve_texels, band_texels, glyphs })
+    pub fn into_packed(self) -> PackedAtlas {
+        self.packed
+    }
+
+    /// Brings the textures up to date with `atlas`: drops evicted or replaced
+    /// glyphs, then packs new ones into the freed space first.
+    pub fn sync(&mut self, atlas: &SluggerAtlas) -> Result<PackUpdate, PackError> {
+        let height = (self.curve_alloc.height(), self.band_alloc.height());
+
+        let gone: Vec<GlyphKey> = self
+            .placed
+            .iter()
+            .filter(|(k, p)| atlas.get(**k).is_none_or(|h| atlas.entry(h).serial != p.serial))
+            .map(|(k, _)| *k)
+            .collect();
+        for k in gone {
+            let p = self.placed.remove(&k).unwrap();
+            self.curve_alloc.free(p.curves.0, p.curves.1);
+            self.band_alloc.free(p.bands.0, p.bands.1);
+            self.packed.glyphs.remove(&k);
+        }
+
+        // oldest first, so packing is deterministic
+        let mut new: Vec<(GlyphKey, &GlyphEntry)> = atlas
+            .index
+            .iter()
+            .filter(|(k, _)| !self.placed.contains_key(k))
+            .map(|(k, &h)| (*k, atlas.entry(h)))
+            .collect();
+        new.sort_by_key(|(_, e)| e.serial);
+
+        let (mut curve_rows, mut band_rows) = (BTreeSet::new(), BTreeSet::new());
+        for (key, entry) in new {
+            let start = entry.curve_start as usize;
+            let curves = &atlas.curves[start..start + entry.curve_count as usize];
+
+            let mut w = CurveWriter::default();
+            let rel: Vec<usize> = curves.iter().map(|c| w.push(c)).collect();
+            let c_len = w.texels.len();
+            let c_at = self.curve_alloc.alloc(c_len);
+            let locs = rel.iter().map(|&r| texel_xy(c_at + r)).collect::<Result<Vec<_>, _>>();
+            let built = locs.and_then(|locs| band_block(entry, curves, &locs));
+            let (block, mut glyph) = match built {
+                Ok(b) => b,
+                Err(e) => {
+                    self.curve_alloc.free(c_at, c_len);
+                    return Err(e);
+                }
+            };
+            let b_at = self.band_alloc.alloc(block.len());
+            glyph.location = match texel_xy(b_at) {
+                Ok(l) => l,
+                Err(e) => {
+                    self.curve_alloc.free(c_at, c_len);
+                    self.band_alloc.free(b_at, block.len());
+                    return Err(e);
+                }
+            };
+
+            let curve_end = self.curve_alloc.height() * TEXTURE_WIDTH;
+            self.packed.curve_texels.resize(curve_end, [0; 4]);
+            for (i, t) in w.texels.iter().enumerate() {
+                self.packed.curve_texels[c_at + i] = t.map(|v| f16::from_f32(v).to_bits());
+            }
+            let band_end = self.band_alloc.height() * TEXTURE_WIDTH;
+            self.packed.band_texels.resize(band_end, [0; 2]);
+            self.packed.band_texels[b_at..b_at + block.len()].copy_from_slice(&block);
+
+            rows_of(c_at, c_len, &mut curve_rows);
+            rows_of(b_at, block.len(), &mut band_rows);
+            self.placed.insert(key, Placed { serial: entry.serial, curves: (c_at, c_len), bands: (b_at, block.len()) });
+            self.packed.glyphs.insert(key, glyph);
+        }
+
+        Ok(PackUpdate {
+            curve_rows: curve_rows.into_iter().collect(),
+            band_rows: band_rows.into_iter().collect(),
+            grew: (self.curve_alloc.height(), self.band_alloc.height()) != height,
+        })
+    }
+}
+
+/// Packs every live glyph of `atlas` into fresh texture data. Use a [`Packer`]
+/// to keep textures up to date as glyphs come and go.
+pub fn pack(atlas: &SluggerAtlas) -> Result<PackedAtlas, PackError> {
+    let mut packer = Packer::new();
+    packer.sync(atlas)?;
+    Ok(packer.into_packed())
 }
 
 #[cfg(test)]
