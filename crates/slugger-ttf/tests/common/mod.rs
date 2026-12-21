@@ -22,7 +22,14 @@ pub fn test_fonts() -> Vec<(PathBuf, Vec<u8>)> {
     if paths.is_empty() {
         eprintln!("no test font found; set SLUGGER_TEST_FONT to run real-font checks");
     }
-    paths.into_iter().map(|p| { let d = std::fs::read(&p).unwrap(); (p, d) }).collect()
+    // a font named explicitly must be readable: never skip it
+    paths
+        .into_iter()
+        .map(|p| {
+            let d = std::fs::read(&p).unwrap_or_else(|e| panic!("{}: cannot read font: {e}", p.display()));
+            (p, d)
+        })
+        .collect()
 }
 
 /// True if the font stores cubic curves (CFF / OpenType), false for TrueType quadratics.
