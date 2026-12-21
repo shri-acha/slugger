@@ -17,12 +17,22 @@
 use std::collections::{BTreeSet, HashMap};
 
 use half::f16;
-use slugger_core::{Curve, GlyphKey};
-
-use slugger_core::GlyphCache;
+use slugger_core::{Curve, GlyphCache, GlyphKey};
 
 use crate::alloc::RowAlloc;
-use crate::atlas::{GlyphEntry, SluggerAtlas};
+use crate::atlas::{GlyphEntry, SluggerAtlas, TrackedAtlas};
+
+#[cfg(test)]
+thread_local! {
+    /// Glyphs a sync looked at, so tests can see that a proven hit looks at none.
+    static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[inline(always)]
+fn scanned(_n: usize) {
+    #[cfg(test)]
+    SCANNED.with(|c| c.set(c.get() + _n));
+}
 
 /// Width of both textures, fixed by the shaders.
 pub const TEXTURE_WIDTH: usize = 4096;
@@ -213,7 +223,11 @@ struct Placed {
 }
 
 /// Rows of the textures that a `Packer::sync` changed. Upload these rows; if
-/// the height grew, the textures need reallocating first.
+/// the height grew, the textures need reallocating first (keeping their rows).
+///
+/// After a failed sync, the next successful one also reports every row the
+/// failed ones wrote and any growth they caused, so applying only the updates
+/// of successful syncs keeps an uploaded copy exact.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PackUpdate {
     pub curve_rows: Vec<usize>,
@@ -227,14 +241,66 @@ impl PackUpdate {
     }
 }
 
+/// What a tracked sync proved: `source` at `revision` was packed, and the
+/// atlas had issued serials up to `issued`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Proof {
+    source: u64,
+    revision: u64,
+    issued: u64,
+}
+
+/// How a sync decides that a placed glyph is still current.
+#[derive(Clone, Copy)]
+enum Keep {
+    /// live under the same key with the same serial (`Packer::sync`)
+    SameSerial,
+    /// the same, unless the serial is one issued in `(after, upto]`: those
+    /// belong to inserts since the proof, even where an older entry had been
+    /// given the same serial by a raw edit or an import
+    SameSerialIssuedBefore { after: u64, upto: u64 },
+    /// nothing: repack everything (unproven tracked boundary)
+    Nothing,
+}
+
 /// Keeps a `PackedAtlas` in step with a `SluggerAtlas`, packing only glyphs
 /// that were added or replaced and reusing the texture space of evicted ones.
 /// The textures never shrink.
+///
+/// # What `sync` can see
+///
+/// [`sync`](Self::sync) matches glyphs by key and [`GlyphEntry::serial`]. It
+/// repacks a key that is new, gone, or has a different serial (every
+/// [`insert`](slugger_core::GlyphCache::insert) gives a new one, even for an
+/// identical outline), also when the atlas passed in is a different one. It
+/// **cannot see**:
+///
+/// - an in-place edit of `curves`, `bounds` or other entry fields that keeps
+///   the serial;
+/// - a switch to another atlas that has the same keys with the same serials
+///   (two atlases filled the same way have equal serials).
+///
+/// After such changes either re-`insert` the changed glyphs, or start a new
+/// `Packer` and upload its textures in full, or use [`TrackedAtlas`] with
+/// [`sync_tracked`](Self::sync_tracked), which sees them. A raw sync looks at
+/// every placed glyph and every live key, even when nothing changed; making it
+/// constant time without tracking is not possible, because writes to the
+/// public fields leave no trace.
 pub struct Packer {
     packed: PackedAtlas,
     curve_alloc: RowAlloc,
     band_alloc: RowAlloc,
     placed: HashMap<GlyphKey, Placed>,
+    /// rows written since the last successful sync
+    pending_curve_rows: BTreeSet<usize>,
+    pending_band_rows: BTreeSet<usize>,
+    /// texture heights the last successful sync reported
+    reported: (usize, usize),
+    /// last successful `sync_tracked`, cleared by any other sync or failure
+    proven: Option<Proof>,
+    /// placements may come from tracked work (successful or not), whose
+    /// serials mean nothing to a raw sync; cleared by a successful raw sync
+    tracked_layout: bool,
 }
 
 impl Default for Packer {
@@ -249,6 +315,13 @@ fn rows_of(start: usize, len: usize, rows: &mut BTreeSet<usize>) {
     }
 }
 
+/// Grows `texels` to cover `rows` rows; never shrinks it.
+fn grow_to<T: Copy>(texels: &mut Vec<T>, rows: usize, zero: T) {
+    if texels.len() < rows * TEXTURE_WIDTH {
+        texels.resize(rows * TEXTURE_WIDTH, zero);
+    }
+}
+
 impl Packer {
     pub fn new() -> Self {
         Self {
@@ -256,6 +329,11 @@ impl Packer {
             curve_alloc: RowAlloc::new(TEXTURE_WIDTH),
             band_alloc: RowAlloc::new(TEXTURE_WIDTH),
             placed: HashMap::new(),
+            pending_curve_rows: BTreeSet::new(),
+            pending_band_rows: BTreeSet::new(),
+            reported: (0, 0),
+            proven: None,
+            tracked_layout: false,
         }
     }
 
@@ -268,14 +346,74 @@ impl Packer {
     }
 
     /// Brings the textures up to date with `atlas`: drops evicted or replaced
-    /// glyphs, then packs new ones into the freed space first.
+    /// glyphs, then packs new ones into the freed space first. See
+    /// [What `sync` can see](Self#what-sync-can-see) for the changes it
+    /// cannot detect and how to recover from them.
+    ///
+    /// The first `sync` after a [`sync_tracked`](Self::sync_tracked) that did
+    /// any work (successful or failed) repacks every glyph, about the cost of
+    /// a full pack, because serials from a tracked source prove nothing about
+    /// this atlas. That stays so until a `sync` succeeds; later raw syncs are
+    /// incremental again.
     pub fn sync(&mut self, atlas: &SluggerAtlas) -> Result<PackUpdate, PackError> {
-        let height = (self.curve_alloc.height(), self.band_alloc.height());
+        self.proven = None;
+        let keep = if self.tracked_layout { Keep::Nothing } else { Keep::SameSerial };
+        let update = self.sync_inner(atlas, keep)?;
+        self.tracked_layout = false;
+        Ok(update)
+    }
 
+    /// Like [`sync`](Self::sync) for a [`TrackedAtlas`], but returns an empty
+    /// update at once, without looking at any glyph or allocating, when it is
+    /// the source this packer last synced successfully and has not changed
+    /// since.
+    ///
+    /// After changes made only through
+    /// [`GlyphCache`](slugger_core::GlyphCache), it repacks what those changes
+    /// touched, as `sync` does. On a boundary it cannot prove (another source,
+    /// a [`TrackedAtlas::atlas_mut`] since this packer's last sync, a raw
+    /// `sync` or a failure in between, or the first sync) it repacks every
+    /// glyph, so those calls cost about a full pack and report every row in
+    /// use, even if nothing was written. The next raw [`sync`](Self::sync)
+    /// after it repacks everything too.
+    pub fn sync_tracked(&mut self, atlas: &TrackedAtlas) -> Result<PackUpdate, PackError> {
+        let now = Proof { source: atlas.source, revision: atlas.revision, issued: atlas.atlas.next_serial };
+        let keep = match self.proven {
+            Some(p) if p.source == now.source && p.revision == now.revision => return Ok(PackUpdate::default()),
+            Some(p) if p.source == now.source && atlas.raw_at <= p.revision => {
+                Keep::SameSerialIssuedBefore { after: p.issued, upto: now.issued }
+            }
+            _ => Keep::Nothing,
+        };
+        // forget the proof before anything can fail
+        self.proven = None;
+        self.tracked_layout = true;
+        let update = self.sync_inner(&atlas.atlas, keep)?;
+        self.proven = Some(now);
+        Ok(update)
+    }
+
+    fn sync_inner(&mut self, atlas: &SluggerAtlas, keep: Keep) -> Result<PackUpdate, PackError> {
+        if let Keep::Nothing = keep {
+            // start the layout over (like a fresh pack); the textures keep
+            // their height, so rows already allocated are reused
+            self.placed.clear();
+            self.packed.glyphs.clear();
+            self.curve_alloc = RowAlloc::new(TEXTURE_WIDTH);
+            self.band_alloc = RowAlloc::new(TEXTURE_WIDTH);
+        }
+
+        scanned(self.placed.len());
         let gone: Vec<GlyphKey> = self
             .placed
             .iter()
-            .filter(|(k, p)| atlas.get(**k).is_none_or(|h| atlas.entry(h).serial != p.serial))
+            .filter(|(k, p)| {
+                atlas.get(**k).is_none_or(|h| {
+                    let serial = atlas.entry(h).serial;
+                    serial != p.serial
+                        || matches!(keep, Keep::SameSerialIssuedBefore { after, upto } if serial > after && serial <= upto)
+                })
+            })
             .map(|(k, _)| *k)
             .collect();
         for k in gone {
@@ -286,6 +424,7 @@ impl Packer {
         }
 
         // oldest first, so packing is deterministic
+        scanned(atlas.index.len());
         let mut new: Vec<(GlyphKey, &GlyphEntry)> = atlas
             .index
             .iter()
@@ -294,54 +433,69 @@ impl Packer {
             .collect();
         new.sort_by_key(|(_, e)| e.serial);
 
-        let (mut curve_rows, mut band_rows) = (BTreeSet::new(), BTreeSet::new());
         for (key, entry) in new {
-            let start = entry.curve_start as usize;
-            let curves = &atlas.curves[start..start + entry.curve_count as usize];
-
-            let mut w = CurveWriter::default();
-            let rel: Vec<usize> = curves.iter().map(|c| w.push(c)).collect();
-            let c_len = w.texels.len();
-            let c_at = self.curve_alloc.alloc(c_len);
-            let locs = rel.iter().map(|&r| texel_xy(c_at + r)).collect::<Result<Vec<_>, _>>();
-            let built = locs.and_then(|locs| band_block(entry, curves, &locs));
-            let (block, mut glyph) = match built {
-                Ok(b) => b,
-                Err(e) => {
-                    self.curve_alloc.free(c_at, c_len);
-                    return Err(e);
-                }
-            };
-            let b_at = self.band_alloc.alloc(block.len());
-            glyph.location = match texel_xy(b_at) {
-                Ok(l) => l,
-                Err(e) => {
-                    self.curve_alloc.free(c_at, c_len);
-                    self.band_alloc.free(b_at, block.len());
-                    return Err(e);
-                }
-            };
-
-            let curve_end = self.curve_alloc.height() * TEXTURE_WIDTH;
-            self.packed.curve_texels.resize(curve_end, [0; 4]);
-            for (i, t) in w.texels.iter().enumerate() {
-                self.packed.curve_texels[c_at + i] = t.map(|v| f16::from_f32(v).to_bits());
+            if let Err(e) = self.place(key, entry, atlas) {
+                // drop rows that only this failure appended, so retries add
+                // no height; rows already in the textures stay
+                self.curve_alloc.trim(self.packed.curve_height());
+                self.band_alloc.trim(self.packed.band_height());
+                return Err(e);
             }
-            let band_end = self.band_alloc.height() * TEXTURE_WIDTH;
-            self.packed.band_texels.resize(band_end, [0; 2]);
-            self.packed.band_texels[b_at..b_at + block.len()].copy_from_slice(&block);
-
-            rows_of(c_at, c_len, &mut curve_rows);
-            rows_of(b_at, block.len(), &mut band_rows);
-            self.placed.insert(key, Placed { serial: entry.serial, curves: (c_at, c_len), bands: (b_at, block.len()) });
-            self.packed.glyphs.insert(key, glyph);
         }
 
+        let height = (self.packed.curve_height(), self.packed.band_height());
+        let grew = height != self.reported;
+        self.reported = height;
         Ok(PackUpdate {
-            curve_rows: curve_rows.into_iter().collect(),
-            band_rows: band_rows.into_iter().collect(),
-            grew: (self.curve_alloc.height(), self.band_alloc.height()) != height,
+            curve_rows: std::mem::take(&mut self.pending_curve_rows).into_iter().collect(),
+            band_rows: std::mem::take(&mut self.pending_band_rows).into_iter().collect(),
+            grew,
         })
+    }
+
+    /// Packs one glyph and records its rows as pending. On error nothing of
+    /// this glyph stays allocated.
+    fn place(&mut self, key: GlyphKey, entry: &GlyphEntry, atlas: &SluggerAtlas) -> Result<(), PackError> {
+        let start = entry.curve_start as usize;
+        let curves = &atlas.curves[start..start + entry.curve_count as usize];
+
+        let mut w = CurveWriter::default();
+        let rel: Vec<usize> = curves.iter().map(|c| w.push(c)).collect();
+        let c_len = w.texels.len();
+        let c_at = self.curve_alloc.alloc(c_len);
+        let locs = rel.iter().map(|&r| texel_xy(c_at + r)).collect::<Result<Vec<_>, _>>();
+        let built = locs.and_then(|locs| band_block(entry, curves, &locs));
+        let (block, mut glyph) = match built {
+            Ok(b) => b,
+            Err(e) => {
+                self.curve_alloc.free(c_at, c_len);
+                return Err(e);
+            }
+        };
+        let b_at = self.band_alloc.alloc(block.len());
+        glyph.location = match texel_xy(b_at) {
+            Ok(l) => l,
+            Err(e) => {
+                self.curve_alloc.free(c_at, c_len);
+                self.band_alloc.free(b_at, block.len());
+                return Err(e);
+            }
+        };
+
+        grow_to(&mut self.packed.curve_texels, self.curve_alloc.height(), [0; 4]);
+        for (i, t) in w.texels.iter().enumerate() {
+            self.packed.curve_texels[c_at + i] = t.map(|v| f16::from_f32(v).to_bits());
+        }
+        grow_to(&mut self.packed.band_texels, self.band_alloc.height(), [0; 2]);
+        self.packed.band_texels[b_at..b_at + block.len()].copy_from_slice(&block);
+
+        // kept on the packer, so rows written before a failure are still
+        // reported by the next successful sync
+        rows_of(c_at, c_len, &mut self.pending_curve_rows);
+        rows_of(b_at, block.len(), &mut self.pending_band_rows);
+        self.placed.insert(key, Placed { serial: entry.serial, curves: (c_at, c_len), bands: (b_at, block.len()) });
+        self.packed.glyphs.insert(key, glyph);
+        Ok(())
     }
 }
 
@@ -359,6 +513,152 @@ mod tests {
 
     fn line(a: [f32; 2], b: [f32; 2]) -> Curve {
         Curve { points: [a, b, b] }
+    }
+
+    use slugger_core::{FontId, GlyphOutline};
+
+    fn scans<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        let before = SCANNED.with(|c| c.get());
+        let r = f();
+        (r, SCANNED.with(|c| c.get()) - before)
+    }
+
+    fn glyph(g: u32) -> (GlyphKey, GlyphOutline) {
+        let curves = (0..6).map(|i| line([i as f32 * 0.1, 0.0], [0.5, 0.2 + g as f32 * 1e-3])).collect();
+        (GlyphKey { font: FontId(g % 3), glyph: g }, GlyphOutline { curves, bounds: [0.0, 0.0, 1.0, 1.0], advance: 1.0 })
+    }
+
+    fn tracked(n: u32) -> TrackedAtlas {
+        let mut t = TrackedAtlas::new();
+        for g in 0..n {
+            let (k, o) = glyph(g);
+            t.insert(k, o);
+        }
+        t
+    }
+
+    #[test]
+    fn proven_hit_looks_at_no_glyph() {
+        let mut t = tracked(500);
+        let mut p = Packer::new();
+        let (_, n) = scans(|| p.sync_tracked(&t).unwrap());
+        assert!(n >= 500);
+        let (u, n) = scans(|| p.sync_tracked(&t).unwrap());
+        assert_eq!((u, n), (PackUpdate::default(), 0));
+        // a missing eviction is no change
+        assert!(!t.evict(GlyphKey { font: FontId(9), glyph: 9 }));
+        let (u, n) = scans(|| p.sync_tracked(&t).unwrap());
+        assert_eq!((u, n), (PackUpdate::default(), 0));
+    }
+
+    #[test]
+    fn changes_and_other_sources_are_never_a_hit() {
+        let mut t = tracked(100);
+        let other = tracked(100);
+        let mut p = Packer::new();
+        p.sync_tracked(&t).unwrap();
+        assert!(scans(|| p.sync_tracked(&other).unwrap()).1 > 0, "other source");
+        assert!(scans(|| p.sync_tracked(&t).unwrap()).1 > 0, "back to the first");
+        assert_eq!(scans(|| p.sync_tracked(&t).unwrap()).1, 0);
+        t.evict(GlyphKey { font: FontId(0), glyph: 0 });
+        assert!(scans(|| p.sync_tracked(&t).unwrap()).1 > 0, "eviction");
+        let _ = t.atlas_mut();
+        assert!(scans(|| p.sync_tracked(&t).unwrap()).1 > 0, "lent out");
+        p.sync(&t).unwrap();
+        assert!(scans(|| p.sync_tracked(&t).unwrap()).1 > 0, "raw sync in between");
+        assert_eq!(scans(|| p.sync_tracked(&t).unwrap()).1, 0);
+    }
+
+    /// Same-source changes through `GlyphCache` repack only what changed;
+    /// unproven boundaries repack everything.
+    #[test]
+    fn incremental_within_a_trusted_interval_full_on_boundaries() {
+        let mut t = tracked(200);
+        let mut p = Packer::new();
+        p.sync_tracked(&t).unwrap();
+        let (k, o) = glyph(1000);
+        t.insert(k, o);
+        assert!(matches!(p.proven, Some(pr) if pr.source == t.source && t.raw_at <= pr.revision));
+        let u = p.sync_tracked(&t).unwrap();
+        assert_eq!((u.curve_rows.len(), u.band_rows.len()), (1, 1), "{u:?}");
+        assert_eq!(p.proven.unwrap().issued, t.atlas.next_serial);
+        let _ = t.atlas_mut();
+        let u = p.sync_tracked(&t).unwrap();
+        assert_eq!(p.placed.len(), 201);
+        assert_eq!(u.curve_rows, (0..p.packed.curve_height()).collect::<Vec<_>>(), "loan repacks everything");
+    }
+
+    /// Raw-only calls never rebuild; one raw success after tracked work
+    /// rebuilds once and is incremental again from then on.
+    #[test]
+    fn raw_crossing_rebuilds_once() {
+        let mut t = tracked(200);
+        let mut p = Packer::new();
+        p.sync(&t).unwrap();
+        for g in 300..305 {
+            let (k, o) = glyph(g);
+            t.atlas_mut().insert(k, o);
+            let u = p.sync(&t).unwrap();
+            assert_eq!(u.curve_rows.len(), 1, "raw-only change {g}: {u:?}");
+        }
+        assert!(!p.tracked_layout);
+        p.sync_tracked(&t).unwrap();
+        assert!(p.tracked_layout);
+        let full = p.sync(&t).unwrap();
+        assert_eq!(full.curve_rows, (0..p.packed.curve_height()).collect::<Vec<_>>(), "crossing rebuilds");
+        assert!(!p.tracked_layout);
+        let (k, o) = glyph(900);
+        t.atlas_mut().insert(k, o);
+        assert_eq!(p.sync(&t).unwrap().curve_rows.len(), 1, "incremental after the crossing");
+        // a tracked hit leaves the boundary set (the last placing work was tracked)
+        p.sync_tracked(&t).unwrap();
+        p.sync_tracked(&t).unwrap();
+        assert!(p.tracked_layout);
+    }
+
+    #[test]
+    fn raw_sync_looks_at_placed_and_index_as_before() {
+        let t = tracked(300);
+        let mut p = Packer::new();
+        p.sync(&t).unwrap();
+        let (u, n) = scans(|| p.sync(&t).unwrap());
+        assert_eq!((u, n), (PackUpdate::default(), 600));
+    }
+
+    #[test]
+    fn failure_forgets_the_proof() {
+        let mut t = tracked(20);
+        let mut p = Packer::new();
+        p.sync_tracked(&t).unwrap();
+        let curves = (0..5000).map(|i| line([i as f32 / 5000.0, 0.0], [i as f32 / 5000.0, 1.0])).collect();
+        let k = GlyphKey { font: FontId(7), glyph: 7 };
+        t.insert(k, GlyphOutline { curves, bounds: [0.0, 0.0, 1.0, 1.0], advance: 1.0 });
+        assert_eq!(p.sync_tracked(&t), Err(PackError::TooLarge));
+        assert_eq!(p.proven, None);
+        assert_eq!(p.sync_tracked(&t), Err(PackError::TooLarge));
+        t.evict(k);
+        p.sync_tracked(&t).unwrap();
+        assert_eq!(scans(|| p.sync_tracked(&t).unwrap()).1, 0);
+    }
+
+    /// A revision rollover takes a new source: never a hit, always correct.
+    #[test]
+    fn rollover_is_an_unproven_boundary() {
+        let mut t = tracked(30);
+        t.revision = u64::MAX - 1;
+        let mut p = Packer::new();
+        p.sync_tracked(&t).unwrap();
+        let (k, o) = glyph(500);
+        t.insert(k, o);
+        assert_eq!(t.revision, u64::MAX);
+        p.sync_tracked(&t).unwrap();
+        let s = t.source;
+        t.evict(k);
+        assert_ne!(t.source, s);
+        let (u, n) = scans(|| p.sync_tracked(&t).unwrap());
+        assert!(n > 0 && !u.is_empty());
+        assert!(!p.packed.glyphs.contains_key(&k));
+        assert_eq!(p.placed.len(), 30);
     }
 
     #[test]
