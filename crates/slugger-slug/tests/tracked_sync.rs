@@ -459,3 +459,97 @@ fn repeated_partial_errors_then_repair() {
     assert!(end.0 <= start.0 + 1 && end.1 <= start.1 + 1, "{start:?} -> {end:?}");
     assert_hit(&mut packer, &t);
 }
+
+/// The twins really differ: `wobbly` only uses its seed modulo 5, so check.
+fn assert_twins_differ(a: &TrackedAtlas, b: &TrackedAtlas) {
+    for k in a.atlas().glyphs.iter().map(|e| e.key) {
+        let (ha, hb) = (a.get(k).unwrap(), b.get(k).unwrap());
+        let (ea, eb) = (a.entry(ha), b.entry(hb));
+        assert_eq!(ea.serial, eb.serial, "{k:?} serials should collide");
+        let (ra, rb) = (ea.curve_start as usize, eb.curve_start as usize);
+        assert_ne!(
+            &a.curves[ra..ra + ea.curve_count as usize],
+            &b.curves[rb..rb + eb.curve_count as usize],
+            "{k:?}: fixture geometry is identical"
+        );
+    }
+}
+
+/// Regression (453b83a): a raw sync right after tracked work trusted serials
+/// that came from another source.
+#[test]
+fn raw_sync_after_tracked_success_with_colliding_serials() {
+    let (a, b) = (twin(10, 5), twin(10, 901));
+    assert_twins_differ(&a, &b);
+    let mut packer = Packer::new();
+    let mut up = Uploader::default();
+    tracked_checked(&mut packer, &b, &mut up, "tracked B");
+    let u = raw_checked(&mut packer, a.atlas(), &mut up, "raw A after tracked B");
+    assert!(!u.is_empty());
+    // ordinary raw from here on: nothing to do
+    assert_eq!(raw_checked(&mut packer, a.atlas(), &mut up, "raw A again"), PackUpdate::default());
+    tracked_checked(&mut packer, &a, &mut up, "back to tracked");
+    assert_hit(&mut packer, &a);
+}
+
+#[test]
+fn raw_sync_after_tracked_failure_with_colliding_serials() {
+    let a = twin(10, 5);
+    let mut b = twin(10, 901);
+    assert_twins_differ(&a, &b);
+    let mut packer = Packer::new();
+    let mut up = Uploader::default();
+    raw_checked(&mut packer, a.atlas(), &mut up, "raw A");
+    b.insert(key(9, 0), too_large());
+    assert_eq!(packer.sync_tracked(&b), Err(PackError::TooLarge));
+    assert!(packer.packed().glyphs.len() == 10, "partial progress expected");
+    raw_checked(&mut packer, a.atlas(), &mut up, "raw A after failed tracked B");
+    assert_eq!(raw_checked(&mut packer, a.atlas(), &mut up, "raw A again"), PackUpdate::default());
+}
+
+/// The first raw attempt after tracked work fails; the crossing stays
+/// pending until a raw sync succeeds.
+#[test]
+fn failed_first_raw_attempt_keeps_the_crossing_pending() {
+    let a = twin(10, 5);
+    let b = twin(10, 901);
+    let mut a_bad = twin(10, 5).into_inner();
+    a_bad.insert(key(9, 0), too_large());
+    let mut packer = Packer::new();
+    let mut up = Uploader::default();
+    tracked_checked(&mut packer, &b, &mut up, "tracked B");
+    assert_eq!(packer.sync(&a_bad), Err(PackError::TooLarge));
+    assert_eq!(packer.sync(&a_bad), Err(PackError::TooLarge), "retry");
+    raw_checked(&mut packer, a.atlas(), &mut up, "raw A after failed raw attempts");
+    assert_eq!(raw_checked(&mut packer, a.atlas(), &mut up, "raw A again"), PackUpdate::default());
+    // fail straight after tracked work again, then succeed on the bad atlas repaired
+    tracked_checked(&mut packer, &b, &mut up, "tracked B again");
+    assert_eq!(packer.sync(&a_bad), Err(PackError::TooLarge));
+    a_bad.evict(key(9, 0));
+    raw_checked(&mut packer, &a_bad, &mut up, "repaired raw atlas");
+}
+
+/// Crossing back and forth with a glyph that needs several rows: correct each
+/// time, and the textures stop growing.
+#[test]
+fn repeated_raw_tracked_crossings_with_a_multi_row_glyph() {
+    let big = || shapes::outline(shapes::circle_curves([0.5, 0.5], 0.4, 5000, false));
+    let mut t = twin(20, 5);
+    t.insert(key(7, 7), big());
+    let mut r = twin(20, 901).into_inner();
+    let mut other = shapes::outline(shapes::circle_curves([0.5, 0.5], 0.3, 5000, false));
+    other.bounds[2] += 0.01;
+    r.insert(key(7, 7), other); // same key and serial as in t
+    let mut packer = Packer::new();
+    let mut up = Uploader::default();
+    tracked_checked(&mut packer, &t, &mut up, "tracked");
+    raw_checked(&mut packer, &r, &mut up, "raw");
+    let settled = (packer.packed().curve_height(), packer.packed().band_height());
+    for i in 0..5 {
+        tracked_checked(&mut packer, &t, &mut up, &format!("tracked {i}"));
+        assert_hit(&mut packer, &t);
+        raw_checked(&mut packer, &r, &mut up, &format!("raw {i}"));
+        assert_eq!(packer.sync(&r).unwrap(), PackUpdate::default());
+    }
+    assert_eq!((packer.packed().curve_height(), packer.packed().band_height()), settled, "kept growing");
+}

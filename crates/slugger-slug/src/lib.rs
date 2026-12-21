@@ -9,7 +9,8 @@
 //! [`Packer`](Packer#what-sync-can-see)). It also looks at every glyph even
 //! when nothing changed. [`TrackedAtlas`] is an opt-in wrapper that records
 //! changes: [`Packer::sync_tracked`] returns at once for an unchanged atlas
-//! and repacks conservatively after untracked access.
+//! and repacks conservatively after untracked access. Crossing between the
+//! two on one packer, in either direction, repacks everything once.
 
 mod alloc;
 mod atlas;

@@ -25,6 +25,11 @@ fn tracked(glyphs: u32, curves: usize) -> TrackedAtlas {
     atlas
 }
 
+/// See `replacement_seed` in benches/pack.rs: not a multiple of 5 apart.
+fn replacement_seed(g: u32) -> u32 {
+    g + 50_001
+}
+
 /// As `changed` in benches/pack.rs, through the tracked API.
 fn changed(n: u32, same_key: bool) -> (Packer, TrackedAtlas) {
     let mut p = Packer::new();
@@ -32,10 +37,10 @@ fn changed(n: u32, same_key: bool) -> (Packer, TrackedAtlas) {
     p.sync_tracked(&a).unwrap();
     for g in 0..n {
         if same_key {
-            a.insert(key(g), shapes::wobbly(24, g + 50_000));
+            a.insert(key(g), shapes::wobbly(24, replacement_seed(g)));
         } else {
             a.evict(key(g));
-            a.insert(GlyphKey { font: FontId(99), glyph: g }, shapes::wobbly(24, g + 50_000));
+            a.insert(GlyphKey { font: FontId(99), glyph: g }, shapes::wobbly(24, replacement_seed(g)));
         }
     }
     (p, a)
@@ -94,6 +99,22 @@ fn sync(c: &mut Criterion) {
             BatchSize::LargeInput,
         )
     });
+    // crossing cost: the first raw sync after tracked work repacks everything
+    group.bench_function("raw_after_tracked_unchanged", |b| {
+        b.iter_batched_ref(
+            || {
+                let a = tracked(10_000, 24);
+                let mut p = Packer::new();
+                p.sync_tracked(&a).unwrap();
+                (p, a)
+            },
+            |(p, a)| black_box(p).sync(black_box(a.atlas())).unwrap(),
+            BatchSize::LargeInput,
+        )
+    });
+    for g in 0..100 {
+        assert_ne!(shapes::wobbly(24, g), shapes::wobbly(24, replacement_seed(g)), "replacement {g} has the old geometry");
+    }
     for (label, same_key) in [("evict_add_new_keys", false), ("replace_same_key", true)] {
         for n in [10u32, 100] {
             let (mut p, a) = changed(n, same_key);

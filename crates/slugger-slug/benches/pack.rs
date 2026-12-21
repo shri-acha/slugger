@@ -27,6 +27,12 @@ fn atlas(glyphs: u32, curves: usize) -> SluggerAtlas {
     atlas
 }
 
+/// Seed for a replacement outline. `wobbly` uses its seed modulo 5, so the
+/// offset must not be a multiple of 5 or the "new" outline is the old one.
+fn replacement_seed(g: u32) -> u32 {
+    g + 50_001
+}
+
 /// A synced packer and its atlas, then `n` changes: `same_key` re-inserts
 /// existing keys with new outlines, otherwise `n` keys are evicted and `n`
 /// new keys added.
@@ -37,10 +43,10 @@ fn changed(n: u32, same_key: bool) -> (Packer, SluggerAtlas) {
     for g in 0..n {
         let old = GlyphKey { font: FontId(g % 10), glyph: g };
         if same_key {
-            a.insert(old, shapes::wobbly(24, g + 50_000));
+            a.insert(old, shapes::wobbly(24, replacement_seed(g)));
         } else {
             a.evict(old);
-            a.insert(GlyphKey { font: FontId(99), glyph: g }, shapes::wobbly(24, g + 50_000));
+            a.insert(GlyphKey { font: FontId(99), glyph: g }, shapes::wobbly(24, replacement_seed(g)));
         }
     }
     (p, a)
@@ -89,6 +95,9 @@ fn packing(c: &mut Criterion) {
         group.bench_function("initial", |b| {
             b.iter_batched_ref(Packer::new, |p| black_box(p).sync(black_box(&a)).unwrap(), BatchSize::LargeInput)
         });
+    }
+    for g in 0..100 {
+        assert_ne!(shapes::wobbly(24, g), shapes::wobbly(24, replacement_seed(g)), "replacement {g} has the old geometry");
     }
     for (label, same_key) in [("evict_add_new_keys", false), ("replace_same_key", true)] {
         for n in [10u32, 100] {

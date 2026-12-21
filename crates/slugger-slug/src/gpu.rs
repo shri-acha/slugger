@@ -298,6 +298,9 @@ pub struct Packer {
     reported: (usize, usize),
     /// last successful `sync_tracked`, cleared by any other sync or failure
     proven: Option<Proof>,
+    /// placements may come from tracked work (successful or not), whose
+    /// serials mean nothing to a raw sync; cleared by a successful raw sync
+    tracked_layout: bool,
 }
 
 impl Default for Packer {
@@ -330,6 +333,7 @@ impl Packer {
             pending_band_rows: BTreeSet::new(),
             reported: (0, 0),
             proven: None,
+            tracked_layout: false,
         }
     }
 
@@ -345,9 +349,18 @@ impl Packer {
     /// glyphs, then packs new ones into the freed space first. See
     /// [What `sync` can see](Self#what-sync-can-see) for the changes it
     /// cannot detect and how to recover from them.
+    ///
+    /// The first `sync` after a [`sync_tracked`](Self::sync_tracked) that did
+    /// any work (successful or failed) repacks every glyph, about the cost of
+    /// a full pack, because serials from a tracked source prove nothing about
+    /// this atlas. That stays so until a `sync` succeeds; later raw syncs are
+    /// incremental again.
     pub fn sync(&mut self, atlas: &SluggerAtlas) -> Result<PackUpdate, PackError> {
         self.proven = None;
-        self.sync_inner(atlas, Keep::SameSerial)
+        let keep = if self.tracked_layout { Keep::Nothing } else { Keep::SameSerial };
+        let update = self.sync_inner(atlas, keep)?;
+        self.tracked_layout = false;
+        Ok(update)
     }
 
     /// Like [`sync`](Self::sync) for a [`TrackedAtlas`], but returns an empty
@@ -361,7 +374,8 @@ impl Packer {
     /// a [`TrackedAtlas::atlas_mut`] since this packer's last sync, a raw
     /// `sync` or a failure in between, or the first sync) it repacks every
     /// glyph, so those calls cost about a full pack and report every row in
-    /// use, even if nothing was written.
+    /// use, even if nothing was written. The next raw [`sync`](Self::sync)
+    /// after it repacks everything too.
     pub fn sync_tracked(&mut self, atlas: &TrackedAtlas) -> Result<PackUpdate, PackError> {
         let now = Proof { source: atlas.source, revision: atlas.revision, issued: atlas.atlas.next_serial };
         let keep = match self.proven {
@@ -373,6 +387,7 @@ impl Packer {
         };
         // forget the proof before anything can fail
         self.proven = None;
+        self.tracked_layout = true;
         let update = self.sync_inner(&atlas.atlas, keep)?;
         self.proven = Some(now);
         Ok(update)
@@ -571,6 +586,34 @@ mod tests {
         let u = p.sync_tracked(&t).unwrap();
         assert_eq!(p.placed.len(), 201);
         assert_eq!(u.curve_rows, (0..p.packed.curve_height()).collect::<Vec<_>>(), "loan repacks everything");
+    }
+
+    /// Raw-only calls never rebuild; one raw success after tracked work
+    /// rebuilds once and is incremental again from then on.
+    #[test]
+    fn raw_crossing_rebuilds_once() {
+        let mut t = tracked(200);
+        let mut p = Packer::new();
+        p.sync(&t).unwrap();
+        for g in 300..305 {
+            let (k, o) = glyph(g);
+            t.atlas_mut().insert(k, o);
+            let u = p.sync(&t).unwrap();
+            assert_eq!(u.curve_rows.len(), 1, "raw-only change {g}: {u:?}");
+        }
+        assert!(!p.tracked_layout);
+        p.sync_tracked(&t).unwrap();
+        assert!(p.tracked_layout);
+        let full = p.sync(&t).unwrap();
+        assert_eq!(full.curve_rows, (0..p.packed.curve_height()).collect::<Vec<_>>(), "crossing rebuilds");
+        assert!(!p.tracked_layout);
+        let (k, o) = glyph(900);
+        t.atlas_mut().insert(k, o);
+        assert_eq!(p.sync(&t).unwrap().curve_rows.len(), 1, "incremental after the crossing");
+        // a tracked hit leaves the boundary set (the last placing work was tracked)
+        p.sync_tracked(&t).unwrap();
+        p.sync_tracked(&t).unwrap();
+        assert!(p.tracked_layout);
     }
 
     #[test]
