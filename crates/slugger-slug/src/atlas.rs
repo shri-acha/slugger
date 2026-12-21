@@ -11,6 +11,7 @@
 // the shader expects a packed structure which can be represented as list of bytes
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use slugger_core::{Curve, GlyphCache, GlyphKey, GlyphOutline};
 
@@ -169,5 +170,170 @@ impl GlyphCache for SluggerAtlas {
         self.free_curves(start, n);
         self.free_entries.push(handle);
         true
+    }
+}
+
+/// Next source id. Ids are never reused, so a packer's memory of one source
+/// can never match another, wherever either lives.
+static NEXT_SOURCE: AtomicU64 = AtomicU64::new(1);
+
+fn new_source() -> u64 {
+    NEXT_SOURCE
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+        .expect("TrackedAtlas source ids exhausted")
+}
+
+/// A [`SluggerAtlas`] that records every change, so [`Packer::sync_tracked`]
+/// can tell an unchanged atlas in constant time instead of scanning it.
+///
+/// Reads go through `Deref` (or [`atlas`](Self::atlas)). Changes go through
+/// [`GlyphCache`], or through [`atlas_mut`](Self::atlas_mut), which counts as
+/// a change before it lends the atlas out, whatever is then done with it.
+///
+/// Each `TrackedAtlas` has an id that moves with it and is never reused, and
+/// a revision that advances on insert, replacement, successful eviction and
+/// every `atlas_mut`. A packer remembers the id and revision of its last
+/// successful sync; when both still match, nothing can have changed.
+///
+/// [`Packer::sync_tracked`]: crate::Packer::sync_tracked
+pub struct TrackedAtlas {
+    pub(crate) atlas: SluggerAtlas,
+    pub(crate) source: u64,
+    pub(crate) revision: u64,
+    /// revision of the last `atlas_mut`: edits made then were not seen one by one
+    pub(crate) raw_at: u64,
+}
+
+impl Default for TrackedAtlas {
+    fn default() -> Self {
+        Self::from(SluggerAtlas::default())
+    }
+}
+
+impl From<SluggerAtlas> for TrackedAtlas {
+    fn from(atlas: SluggerAtlas) -> Self {
+        Self { atlas, source: new_source(), revision: 0, raw_at: 0 }
+    }
+}
+
+impl std::ops::Deref for TrackedAtlas {
+    type Target = SluggerAtlas;
+
+    fn deref(&self) -> &SluggerAtlas {
+        &self.atlas
+    }
+}
+
+impl TrackedAtlas {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn atlas(&self) -> &SluggerAtlas {
+        &self.atlas
+    }
+
+    /// Lends the atlas out for arbitrary changes. The next
+    /// [`Packer::sync_tracked`](crate::Packer::sync_tracked) of every packer
+    /// then checks the whole atlas, as [`Packer::sync`](crate::Packer::sync)
+    /// does, even if nothing was written.
+    pub fn atlas_mut(&mut self) -> &mut SluggerAtlas {
+        // before lending, so a panic or early return while lent is covered
+        self.advance();
+        self.raw_at = self.revision;
+        &mut self.atlas
+    }
+
+    pub fn into_inner(self) -> SluggerAtlas {
+        self.atlas
+    }
+
+    fn advance(&mut self) {
+        if self.revision == u64::MAX {
+            // a fresh id, so no packer's (id, revision) can match again
+            self.source = new_source();
+            self.revision = 0;
+            self.raw_at = 0;
+        }
+        self.revision += 1;
+    }
+}
+
+impl GlyphCache for TrackedAtlas {
+    type Handle = u32;
+
+    fn get(&self, key: GlyphKey) -> Option<u32> {
+        self.atlas.get(key)
+    }
+
+    fn insert(&mut self, key: GlyphKey, outline: GlyphOutline) -> u32 {
+        self.advance();
+        self.atlas.insert(key, outline)
+    }
+
+    fn evict(&mut self, key: GlyphKey) -> bool {
+        let gone = self.atlas.evict(key);
+        if gone {
+            self.advance();
+        }
+        gone
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slugger_core::FontId;
+
+    fn outline() -> GlyphOutline {
+        let c = Curve { points: [[0.0, 0.0], [0.5, 1.0], [1.0, 0.0]] };
+        GlyphOutline { curves: vec![c, c], bounds: [0.0, 0.0, 1.0, 1.0], advance: 1.0 }
+    }
+
+    #[test]
+    fn revision_advances_only_on_changes() {
+        let k = GlyphKey { font: FontId(0), glyph: 1 };
+        let mut t = TrackedAtlas::new();
+        let r0 = (t.source, t.revision);
+        assert!(!t.evict(k));
+        assert_eq!((t.source, t.revision), r0, "missing eviction");
+        let _ = t.get(k);
+        let _ = t.atlas().len();
+        assert_eq!((t.source, t.revision), r0, "reads");
+        t.insert(k, outline());
+        assert_eq!(t.revision, r0.1 + 1);
+        t.insert(k, outline());
+        assert_eq!(t.revision, r0.1 + 2, "replacement");
+        assert!(t.evict(k));
+        assert_eq!(t.revision, r0.1 + 3);
+        let _ = t.atlas_mut();
+        assert_eq!((t.revision, t.raw_at), (r0.1 + 4, r0.1 + 4));
+        assert_eq!(t.source, r0.0);
+    }
+
+    #[test]
+    fn revision_rollover_takes_a_new_source() {
+        let mut t = TrackedAtlas::new();
+        let other = TrackedAtlas::new();
+        let s = t.source;
+        t.revision = u64::MAX - 1;
+        t.raw_at = u64::MAX - 1;
+        t.insert(GlyphKey { font: FontId(0), glyph: 1 }, outline());
+        assert_eq!((t.source, t.revision), (s, u64::MAX));
+        t.evict(GlyphKey { font: FontId(0), glyph: 1 });
+        assert_ne!(t.source, s);
+        assert!(t.source > other.source, "ids are never reused");
+        assert_eq!((t.revision, t.raw_at), (1, 0));
+    }
+
+    #[test]
+    fn sources_are_unique_and_move_with_the_atlas() {
+        let a = TrackedAtlas::new();
+        let b = TrackedAtlas::default();
+        let c = TrackedAtlas::from(SluggerAtlas::new());
+        assert!(a.source != b.source && b.source != c.source && a.source != c.source);
+        let s = a.source;
+        let moved = Box::new(a);
+        assert_eq!(moved.source, s);
     }
 }

@@ -1,5 +1,9 @@
 //! Cache operations over many glyphs in many fonts.
 //! Run with `cargo bench -p slugger-slug --bench cache`.
+//!
+//! Inputs are `black_box`ed on every call. Batched cases build their input
+//! outside the timing and hand the result back, so Criterion drops it after
+//! the measurement.
 
 #[path = "../tests/common/shapes.rs"]
 mod shapes;
@@ -40,7 +44,7 @@ fn cache(c: &mut Criterion) {
             |items| {
                 let mut atlas = SluggerAtlas::new();
                 for (k, o) in items {
-                    atlas.insert(k, o);
+                    black_box(atlas.insert(black_box(k), o));
                 }
                 atlas
             },
@@ -50,13 +54,19 @@ fn cache(c: &mut Criterion) {
 
     let atlas = filled(&keys, &outline);
     group.bench_function("get_hit", |b| {
-        b.iter(|| keys.iter().filter_map(|&k| atlas.get(black_box(k))).count())
+        b.iter(|| {
+            let atlas = black_box(&atlas);
+            keys.iter().filter_map(|&k| atlas.get(black_box(k))).count()
+        })
     });
 
     group.bench_function("get_or_load_hit", |b| {
         let src = shapes::SynthSource { curves_per_glyph: CURVES, ..Default::default() };
         let mut atlas = filled(&keys, &outline);
-        b.iter(|| keys.iter().filter_map(|&k| atlas.get_or_load(black_box(k), &src)).count())
+        b.iter(|| {
+            let atlas = black_box(&mut atlas);
+            keys.iter().filter_map(|&k| atlas.get_or_load(black_box(k), &src)).count()
+        })
     });
 
     group.bench_function("get_or_load_miss", |b| {
@@ -65,7 +75,7 @@ fn cache(c: &mut Criterion) {
             SluggerAtlas::new,
             |mut atlas| {
                 for &k in &keys {
-                    atlas.get_or_load(k, &src);
+                    black_box(atlas.get_or_load(black_box(k), &src));
                 }
                 atlas
             },
@@ -78,7 +88,7 @@ fn cache(c: &mut Criterion) {
             || filled(&keys, &outline),
             |mut atlas| {
                 for &k in &keys {
-                    atlas.evict(k);
+                    black_box(atlas.evict(black_box(k)));
                 }
                 atlas
             },

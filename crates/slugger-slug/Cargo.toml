@@ -19,3 +19,7 @@ harness = false
 [[bench]]
 name = "pack"
 harness = false
+
+[[bench]]
+name = "tracked"
+harness = false

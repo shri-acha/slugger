@@ -1,7 +1,7 @@
 //! Coverage checks shared by the render and incremental-packing tests.
 
 use slugger_core::{GlyphKey, GlyphOutline};
-use slugger_slug::PackedAtlas;
+use slugger_slug::{PackUpdate, PackedAtlas, TEXTURE_WIDTH};
 
 use super::{slug_cpu, winding};
 
@@ -50,4 +50,81 @@ pub fn coverage_samples(p: &PackedAtlas, k: GlyphKey, bounds: [f32; 4]) -> Vec<f
             slug_cpu::coverage(p, &g, [x, y], PPEM)
         })
         .collect()
+}
+
+/// One packed glyph read back the way the shader reads it, but independent of
+/// where it sits: band metadata, then for every band the curves it lists, as
+/// the `f16` bits of `p1`, `p2` and `p3`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedGlyph {
+    pub band_max: [u8; 2],
+    pub band_transform_bits: [u32; 4],
+    pub bands: Vec<Vec<[u16; 6]>>,
+}
+
+fn texel_at(loc: [u16; 2], offset: usize) -> usize {
+    loc[1] as usize * TEXTURE_WIDTH + loc[0] as usize + offset
+}
+
+pub fn decode_glyph(p: &PackedAtlas, k: GlyphKey) -> DecodedGlyph {
+    let g = p.glyphs[&k];
+    let headers = (g.band_max[0] as usize + 1) + (g.band_max[1] as usize + 1);
+    let bands = (0..headers)
+        .map(|h| {
+            let [count, offset] = p.band_texels[texel_at(g.location, h)];
+            (0..count as usize)
+                .map(|i| {
+                    let [cx, cy] = p.band_texels[texel_at(g.location, offset as usize + i)];
+                    let at = cy as usize * TEXTURE_WIDTH + cx as usize;
+                    let (a, b) = (p.curve_texels[at], p.curve_texels[at + 1]);
+                    [a[0], a[1], a[2], a[3], b[0], b[1]]
+                })
+                .collect()
+        })
+        .collect();
+    DecodedGlyph { band_max: g.band_max, band_transform_bits: g.band_transform.map(f32::to_bits), bands }
+}
+
+/// A renderer that uploads only what `Packer::sync` reports: on `grew` it
+/// reallocates to the new height keeping its old rows, then copies the
+/// reported rows. If the packer ever forgets a row or a growth, the copy
+/// drifts from `PackedAtlas` and `assert_matches` says where.
+#[derive(Default)]
+pub struct Uploader {
+    pub curve: Vec<[u16; 4]>,
+    pub band: Vec<[u16; 2]>,
+    pub uploads: usize,
+}
+
+impl Uploader {
+    pub fn apply(&mut self, u: &PackUpdate, p: &PackedAtlas) {
+        if u.grew {
+            assert!(p.curve_texels.len() >= self.curve.len() && p.band_texels.len() >= self.band.len(), "textures shrank");
+            self.curve.resize(p.curve_texels.len(), [0; 4]);
+            self.band.resize(p.band_texels.len(), [0; 2]);
+        }
+        for &r in &u.curve_rows {
+            let s = r * TEXTURE_WIDTH;
+            assert!(s + TEXTURE_WIDTH <= self.curve.len(), "curve row {r} reported past height without growth");
+            self.curve[s..s + TEXTURE_WIDTH].copy_from_slice(&p.curve_texels[s..s + TEXTURE_WIDTH]);
+        }
+        for &r in &u.band_rows {
+            let s = r * TEXTURE_WIDTH;
+            assert!(s + TEXTURE_WIDTH <= self.band.len(), "band row {r} reported past height without growth");
+            self.band[s..s + TEXTURE_WIDTH].copy_from_slice(&p.band_texels[s..s + TEXTURE_WIDTH]);
+        }
+        self.uploads += 1;
+    }
+
+    pub fn assert_matches(&self, p: &PackedAtlas, label: &str) {
+        assert_eq!(self.curve.len(), p.curve_texels.len(), "{label}: curve height (missed growth)");
+        assert_eq!(self.band.len(), p.band_texels.len(), "{label}: band height (missed growth)");
+        let row = |a: usize| a / TEXTURE_WIDTH;
+        if let Some(i) = (0..self.curve.len()).find(|&i| self.curve[i] != p.curve_texels[i]) {
+            panic!("{label}: curve row {} was changed but never reported", row(i));
+        }
+        if let Some(i) = (0..self.band.len()).find(|&i| self.band[i] != p.band_texels[i]) {
+            panic!("{label}: band row {} was changed but never reported", row(i));
+        }
+    }
 }
