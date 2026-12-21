@@ -5,8 +5,14 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/shri-acha/slugger"
+readme = "README.md"
+keywords = ["font", "glyph", "text", "slug", "gpu"]
+categories = ["rendering", "text-processing", "graphics"]
 
 [workspace.dependencies]
-slugger-core = { path = "crates/slugger-core" }
+slugger-core = { path = "crates/slugger-core", version = "0.1.0" }
+slugger-ttf = { path = "crates/slugger-ttf", version = "0.1.0" }
 ttf-parser = "0.25.1"
 half = "2"

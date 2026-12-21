@@ -3,6 +3,12 @@ name = "slugger-slug"
 description = "GlyphCache that stores outlines in a Slug-style curve/band atlas"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+# LICENSE-SLUG-MIT covers tests/common/slug_cpu.rs, a port of the Slug pixel shader
 
 [dependencies]
 slugger-core.workspace = true
@@ -10,7 +16,7 @@ half.workspace = true
 
 [dev-dependencies]
 criterion = "0.8.2"
-slugger-ttf = { path = "../slugger-ttf" }
+slugger-ttf.workspace = true
 
 [[bench]]
 name = "cache"

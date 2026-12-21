@@ -1,6 +1,12 @@
 //! A CPU port of `SlugRender` from `shaders/slug_fragment.wgsl`. It reads a
 //! `PackedAtlas` exactly the way the fragment shader reads its two textures, so
 //! tests can check coverage end to end: cache, banding, packing and f16 data.
+//!
+//! Ported from `SlugPixelShader.hlsl` in https://github.com/EricLengyel/Slug
+//! (commit e8c5f6dfdf04c7d855cd4a6d00325a96e72e701d), by way of the WGSL port.
+//! Slug shader code Copyright 2017 by Eric Lengyel, used under the MIT License
+//! (see `LICENSE-SLUG-MIT` in this crate). The Slug repository asks software
+//! that distributes this code to credit Eric Lengyel.
 
 use half::f16;
 use slugger_slug::{PackedAtlas, PackedGlyph, TEXTURE_WIDTH};
