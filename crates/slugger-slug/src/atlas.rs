@@ -103,6 +103,12 @@ impl SluggerAtlas {
 
     /// Reserves `n` curve slots, reusing freed ones where they fit.
     fn alloc_curves(&mut self, n: usize) -> usize {
+        // An empty range at 0 is inside `curves` at any length. Taking it
+        // from the free list or the end would tie it to a position that a
+        // later eviction can shrink `curves` below.
+        if n == 0 {
+            return 0;
+        }
         if let Some(start) = self.free_curves.take(n) {
             return start;
         }
@@ -305,6 +311,36 @@ mod tests {
     fn outline() -> GlyphOutline {
         let c = Curve { points: [[0.0, 0.0], [0.5, 1.0], [1.0, 0.0]] };
         GlyphOutline { curves: vec![c, c], bounds: [0.0, 0.0, 1.0, 1.0], advance: 1.0 }
+    }
+
+    /// Every live range must stay inside `curves`, whatever shrinks it.
+    fn assert_in_curves(a: &SluggerAtlas) {
+        for &h in a.index.values() {
+            let e = a.entry(h);
+            assert!(e.curve_start as usize + e.curve_count as usize <= a.curves.len());
+        }
+    }
+
+    #[test]
+    fn empty_outlines_take_no_curves_and_stay_valid() {
+        let k = |g| GlyphKey { font: FontId(0), glyph: g };
+        let empty = || GlyphOutline { curves: Vec::new(), bounds: [0.0; 4], advance: 0.5 };
+        let mut a = SluggerAtlas::new();
+        a.insert(k(1), outline());
+        a.insert(k(2), outline());
+        a.insert(k(3), outline());
+        a.evict(k(2)); // hole at 2..4
+        let h = a.insert(k(4), empty());
+        assert_eq!((a.entry(h).curve_start, a.entry(h).curve_count), (0, 0));
+        assert_eq!(a.free_curve_slots(), 2, "the hole is untouched");
+        let h = a.insert(k(5), empty());
+        assert_eq!(a.entry(h).curve_start, 0, "at the end too");
+        a.evict(k(3));
+        a.evict(k(1));
+        assert!(a.curves.is_empty());
+        assert_in_curves(&a);
+        assert!(a.evict(k(4)) && a.evict(k(5)));
+        assert_eq!((a.curves.len(), a.free_curve_slots()), (0, 0));
     }
 
     #[test]

@@ -11,10 +11,16 @@ pub const PPEM: f32 = 64.0;
 /// 2 px of an edge: full coverage inside, none outside. Returns how many pixels
 /// were checked.
 pub fn check_glyph_grid(p: &PackedAtlas, k: GlyphKey, outline: &GlyphOutline, label: &str, steps: usize) -> usize {
+    check_glyph_counts(p, k, outline, label, steps).0
+}
+
+/// Like [`check_glyph_grid`], but returns `(checked, inside)`: how many
+/// pixels were checked and how many of those had to be fully covered.
+pub fn check_glyph_counts(p: &PackedAtlas, k: GlyphKey, outline: &GlyphOutline, label: &str, steps: usize) -> (usize, usize) {
     let g = p.glyphs[&k];
     let [x0, y0, x1, y1] = outline.bounds;
     let pad = 0.1;
-    let mut checked = 0;
+    let (mut checked, mut filled) = (0, 0);
     for j in 0..steps {
         for i in 0..steps {
             // odd offsets keep samples off vertices and band edges
@@ -28,9 +34,10 @@ pub fn check_glyph_grid(p: &PackedAtlas, k: GlyphKey, outline: &GlyphOutline, la
             let want = if inside { 1.0 } else { 0.0 };
             assert!((c - want).abs() < 0.02, "{label}: coverage {c} at ({x}, {y}), inside = {inside}");
             checked += 1;
+            filled += inside as usize;
         }
     }
-    checked
+    (checked, filled)
 }
 
 pub fn check_glyph(p: &PackedAtlas, k: GlyphKey, outline: &GlyphOutline, label: &str) -> usize {

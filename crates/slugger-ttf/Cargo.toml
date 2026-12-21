@@ -3,6 +3,11 @@ name = "slugger-ttf"
 description = "OutlineSource for TrueType/OpenType fonts via ttf-parser"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 slugger-core.workspace = true
