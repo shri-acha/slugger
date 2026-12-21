@@ -25,13 +25,18 @@ fn tracked(glyphs: u32, curves: usize) -> TrackedAtlas {
     atlas
 }
 
-fn replaced(n: u32) -> (Packer, TrackedAtlas) {
+/// As `changed` in benches/pack.rs, through the tracked API.
+fn changed(n: u32, same_key: bool) -> (Packer, TrackedAtlas) {
     let mut p = Packer::new();
     let mut a = tracked(10_000, 24);
     p.sync_tracked(&a).unwrap();
     for g in 0..n {
-        a.evict(key(g));
-        a.insert(GlyphKey { font: FontId(99), glyph: g }, shapes::wobbly(24, g + 50_000));
+        if same_key {
+            a.insert(key(g), shapes::wobbly(24, g + 50_000));
+        } else {
+            a.evict(key(g));
+            a.insert(GlyphKey { font: FontId(99), glyph: g }, shapes::wobbly(24, g + 50_000));
+        }
     }
     (p, a)
 }
@@ -58,7 +63,8 @@ fn sync(c: &mut Criterion) {
             b.iter_batched_ref(Packer::new, |p| black_box(p).sync_tracked(black_box(&a)).unwrap(), BatchSize::LargeInput)
         });
     }
-    // after atlas_mut with no write: everything is checked, nothing repacked
+    // conservative invalidation: after atlas_mut with no write, everything is
+    // repacked and reported
     group.bench_function("after_atlas_mut_unchanged", |b| {
         b.iter_batched_ref(
             || {
@@ -74,17 +80,34 @@ fn sync(c: &mut Criterion) {
             BatchSize::LargeInput,
         )
     });
-    for n in [10u32, 100] {
-        let (mut p, a) = replaced(n);
-        assert!(!p.sync_tracked(&a).unwrap().is_empty());
-        group.throughput(Throughput::Elements(n as u64));
-        group.bench_function(format!("replace_{n}_glyphs"), |b| {
-            b.iter_batched_ref(
-                || replaced(n),
-                |(p, a)| black_box(p).sync_tracked(black_box(&*a)).unwrap(),
-                BatchSize::LargeInput,
-            )
-        });
+    // conservative invalidation: a raw sync in between, then a tracked one
+    group.bench_function("after_raw_sync_unchanged", |b| {
+        b.iter_batched_ref(
+            || {
+                let a = tracked(10_000, 24);
+                let mut p = Packer::new();
+                p.sync_tracked(&a).unwrap();
+                p.sync(&a).unwrap();
+                (p, a)
+            },
+            |(p, a)| black_box(p).sync_tracked(black_box(&*a)).unwrap(),
+            BatchSize::LargeInput,
+        )
+    });
+    for (label, same_key) in [("evict_add_new_keys", false), ("replace_same_key", true)] {
+        for n in [10u32, 100] {
+            let (mut p, a) = changed(n, same_key);
+            let u = p.sync_tracked(&a).unwrap();
+            assert!(!u.is_empty() && u.curve_rows.len() < 50, "{label} {n}: not incremental: {}", u.curve_rows.len());
+            group.throughput(Throughput::Elements(n as u64));
+            group.bench_function(format!("{label}_{n}"), |b| {
+                b.iter_batched_ref(
+                    || changed(n, same_key),
+                    |(p, a)| black_box(p).sync_tracked(black_box(&*a)).unwrap(),
+                    BatchSize::LargeInput,
+                )
+            });
+        }
     }
     group.finish();
 }

@@ -120,9 +120,11 @@ fn edits_through_atlas_mut_are_seen() {
     assert!(!tracked_checked(&mut packer, &atlas, &mut up, "bounds").is_empty());
     atlas.atlas_mut().glyphs[h].serial += 99;
     tracked_checked(&mut packer, &atlas, &mut up, "serial");
-    // lending without writing is not a change, but cannot be proven unchanged
+    // lending without writing is not a change, but cannot be proven
+    // unchanged: documented to repack (and report) every glyph
     let _ = atlas.atlas_mut();
-    assert_eq!(tracked_checked(&mut packer, &atlas, &mut up, "no write"), PackUpdate::default());
+    let u = tracked_checked(&mut packer, &atlas, &mut up, "no write");
+    assert!(!u.is_empty() && !u.grew, "{u:?}");
     assert_hit(&mut packer, &atlas);
 }
 
@@ -207,24 +209,41 @@ fn two_packers_remember_their_own_sync() {
 }
 
 /// Raw syncs in between: the packer forgets its proof whenever it syncs
-/// anything without one.
+/// anything without one, and the next tracked sync repacks everything.
+/// Raw-to-raw switches use sources with other keys, as `sync` documents;
+/// tracked sources share keys and serials with each other.
 #[test]
 fn mixed_raw_and_tracked_calls() {
     let mut a = filled(150);
     let b = twin(150, 9);
+    let raw_b = {
+        let mut r = SluggerAtlas::new();
+        for g in 0..150 {
+            r.insert(key(40 + g % 3, g), shapes::wobbly(5 + g as usize % 7, g));
+        }
+        r
+    };
     let mut packer = Packer::new();
     let mut up = Uploader::default();
     tracked_checked(&mut packer, &a, &mut up, "tracked A");
-    raw_checked(&mut packer, &b, &mut up, "raw B");
+    raw_checked(&mut packer, &raw_b, &mut up, "raw B");
     tracked_checked(&mut packer, &a, &mut up, "tracked A after raw B");
     raw_checked(&mut packer, &a, &mut up, "raw A");
-    assert_eq!(tracked_checked(&mut packer, &a, &mut up, "tracked A after raw A"), PackUpdate::default());
+    let u = tracked_checked(&mut packer, &a, &mut up, "tracked A after raw A");
+    assert!(!u.is_empty(), "crossing raw -> tracked repacks: {u:?}");
+    assert_hit(&mut packer, &a);
     a.insert(key(6, 6), shapes::star());
     raw_checked(&mut packer, a.atlas(), &mut up, "raw A changed");
     tracked_checked(&mut packer, &a, &mut up, "tracked A changed");
     assert_hit(&mut packer, &a);
     // tracked syncs of other sources between raw ones
-    let plain = twin(150, 10).into_inner();
+    let plain = {
+        let mut r = SluggerAtlas::new();
+        for g in 0..150 {
+            r.insert(key(50, g), shapes::wobbly(6, g + 7));
+        }
+        r
+    };
     raw_checked(&mut packer, &plain, &mut up, "raw plain");
     tracked_checked(&mut packer, &b, &mut up, "tracked B");
     raw_checked(&mut packer, &plain, &mut up, "raw plain again");
@@ -294,4 +313,149 @@ fn auto_traits_are_unchanged() {
     let atlas = SluggerAtlas::new();
     let moved_out = atlas.curves;
     assert!(moved_out.is_empty());
+}
+
+/// The serial the next insert into `t` will get, read from the live entries
+/// (no glyph evicted or re-serialed yet, so it is the count of inserts + 1).
+fn next_serial_after(inserts: u64) -> u64 {
+    inserts + 1
+}
+
+/// Regression (80fab93): a public serial set through `atlas_mut` to the value
+/// the next insert gets, a sync, then that key replaced: equal serials, new
+/// geometry, and the trusted path kept the old glyph.
+#[test]
+fn serial_collision_from_a_loan_is_repacked() {
+    let mut t = TrackedAtlas::new();
+    for g in 0..10 {
+        t.insert(key(0, g), shapes::wobbly(8, g));
+    }
+    let mut packer = Packer::new();
+    let mut up = Uploader::default();
+    tracked_checked(&mut packer, &t, &mut up, "first");
+    let h = t.get(key(0, 3)).unwrap() as usize;
+    t.atlas_mut().glyphs[h].serial = next_serial_after(10);
+    tracked_checked(&mut packer, &t, &mut up, "after serial loan");
+    t.insert(key(0, 3), shapes::star());
+    assert_eq!(t.entry(t.get(key(0, 3)).unwrap()).serial, 11, "probe no longer collides");
+    let u = tracked_checked(&mut packer, &t, &mut up, "replaced under the colliding serial");
+    assert!(!u.curve_rows.is_empty() && !u.band_rows.is_empty(), "{u:?}");
+    assert_hit(&mut packer, &t);
+}
+
+/// The collision n inserts later, with trusted syncs in between.
+#[test]
+fn delayed_serial_collision_is_repacked() {
+    let mut t = TrackedAtlas::new();
+    for g in 0..10 {
+        t.insert(key(0, g), shapes::wobbly(8, g));
+    }
+    let mut packer = Packer::new();
+    let mut up = Uploader::default();
+    tracked_checked(&mut packer, &t, &mut up, "first");
+    let h = t.get(key(0, 3)).unwrap() as usize;
+    t.atlas_mut().glyphs[h].serial = next_serial_after(10) + 3; // 14
+    tracked_checked(&mut packer, &t, &mut up, "loan");
+    for g in 20..23 {
+        t.insert(key(1, g), shapes::circle(8)); // 11, 12, 13
+        tracked_checked(&mut packer, &t, &mut up, "intervening insert");
+        assert_hit(&mut packer, &t);
+    }
+    t.insert(key(0, 3), shapes::ring()); // 14
+    assert_eq!(t.entry(t.get(key(0, 3)).unwrap()).serial, 14);
+    assert!(!tracked_checked(&mut packer, &t, &mut up, "delayed collision").is_empty());
+    assert_hit(&mut packer, &t);
+    // identical geometry under the same key is still a reported replacement
+    t.insert(key(0, 3), shapes::ring());
+    assert!(!tracked_checked(&mut packer, &t, &mut up, "identical replacement").is_empty());
+}
+
+/// Future serials imported through `From`.
+#[test]
+fn serial_collision_imported_through_from_is_repacked() {
+    let mut raw = SluggerAtlas::new();
+    for g in 0..10 {
+        raw.insert(key(0, g), shapes::wobbly(8, g));
+    }
+    let h = raw.get(key(0, 3)).unwrap() as usize;
+    raw.glyphs[h].serial = 11;
+    let h4 = raw.get(key(0, 4)).unwrap() as usize;
+    raw.glyphs[h4].serial = 13;
+    let mut t = TrackedAtlas::from(raw);
+    let mut packer = Packer::new();
+    let mut up = Uploader::default();
+    tracked_checked(&mut packer, &t, &mut up, "imported");
+    t.insert(key(0, 3), shapes::star()); // 11
+    assert!(!tracked_checked(&mut packer, &t, &mut up, "first collision").is_empty());
+    t.insert(key(2, 0), shapes::circle(8)); // 12
+    tracked_checked(&mut packer, &t, &mut up, "between");
+    t.insert(key(0, 4), shapes::donut()); // 13
+    assert!(!tracked_checked(&mut packer, &t, &mut up, "second collision").is_empty());
+    assert_hit(&mut packer, &t);
+}
+
+/// Two readers whose last syncs straddle the loan and the collision.
+#[test]
+fn readers_at_different_revisions_see_the_collision() {
+    let mut t = TrackedAtlas::new();
+    for g in 0..10 {
+        t.insert(key(0, g), shapes::wobbly(8, g));
+    }
+    let (mut p1, mut p2) = (Packer::new(), Packer::new());
+    let (mut u1, mut u2) = (Uploader::default(), Uploader::default());
+    tracked_checked(&mut p1, &t, &mut u1, "p1 before loan");
+    let h = t.get(key(0, 3)).unwrap() as usize;
+    t.atlas_mut().glyphs[h].serial = 12;
+    tracked_checked(&mut p2, &t, &mut u2, "p2 after loan");
+    t.insert(key(5, 5), shapes::circle(8)); // 11
+    tracked_checked(&mut p2, &t, &mut u2, "p2 trusted step");
+    t.insert(key(0, 3), shapes::star()); // 12
+    tracked_checked(&mut p2, &t, &mut u2, "p2 after collision");
+    tracked_checked(&mut p1, &t, &mut u1, "p1 after collision");
+    assert_hit(&mut p1, &t);
+    assert_hit(&mut p2, &t);
+}
+
+/// Conservative invalidation must not grow textures: a glyph needing several
+/// rows, lent out and resynced again and again.
+#[test]
+fn repeated_invalidation_with_a_multi_row_glyph_stays_flat() {
+    let mut t = filled(50);
+    t.insert(key(7, 7), shapes::outline(shapes::circle_curves([0.5, 0.5], 0.4, 5000, false)));
+    let mut packer = Packer::new();
+    let mut up = Uploader::default();
+    tracked_checked(&mut packer, &t, &mut up, "first");
+    let start = (packer.packed().curve_height(), packer.packed().band_height());
+    for i in 0..6 {
+        let _ = t.atlas_mut();
+        let u = tracked_checked(&mut packer, &t, &mut up, &format!("loan {i}"));
+        assert!(!u.grew, "loan {i}: {u:?}");
+        // and crossing raw/tracked
+        tracked_checked(&mut packer, &twin(30, i as u32), &mut up, "other source");
+        tracked_checked(&mut packer, &t, &mut up, "back");
+    }
+    assert_eq!((packer.packed().curve_height(), packer.packed().band_height()), start);
+}
+
+/// Repeated failures on the tracked path, then repair.
+#[test]
+fn repeated_partial_errors_then_repair() {
+    let mut t = filled(40);
+    let mut packer = Packer::new();
+    let mut up = Uploader::default();
+    tracked_checked(&mut packer, &t, &mut up, "first");
+    let start = (packer.packed().curve_height(), packer.packed().band_height());
+    for g in 0..30 {
+        t.insert(key(8, g), shapes::wobbly(10, g));
+    }
+    t.insert(key(9, 0), too_large());
+    for _ in 0..5 {
+        assert_eq!(packer.sync_tracked(&t), Err(PackError::TooLarge));
+    }
+    t.evict(key(9, 0));
+    let u = tracked_checked(&mut packer, &t, &mut up, "repaired");
+    assert!(!u.is_empty());
+    let end = (packer.packed().curve_height(), packer.packed().band_height());
+    assert!(end.0 <= start.0 + 1 && end.1 <= start.1 + 1, "{start:?} -> {end:?}");
+    assert_hit(&mut packer, &t);
 }

@@ -46,6 +46,11 @@ impl FreeList {
     pub(crate) fn free_total(&self) -> usize {
         self.spans.iter().map(|&(_, l)| l).sum()
     }
+
+    /// True if all of `0..len` is free.
+    fn is_all_free(&self, len: usize) -> bool {
+        self.spans == [(0, len)]
+    }
 }
 
 /// Allocates runs of texels in a texture `width` texels wide. A run of up to
@@ -88,6 +93,15 @@ impl RowAlloc {
         self.rows.resize_with(first + k, FreeList::default);
         self.rows[first + k - 1].give(len - (k - 1) * w, k * w - len);
         first * w
+    }
+
+    /// Drops trailing rows at or above `keep` that are entirely free, so an
+    /// allocation that was freed straight away (a failed glyph) leaves no
+    /// height behind. Rows below `keep` stay.
+    pub(crate) fn trim(&mut self, keep: usize) {
+        while self.rows.len() > keep && self.rows.last().is_some_and(|r| r.is_all_free(self.width)) {
+            self.rows.pop();
+        }
     }
 
     pub(crate) fn free(&mut self, start: usize, len: usize) {
@@ -133,5 +147,21 @@ mod tests {
         assert_eq!(a.alloc(12), 52);
         a.free(big, 20);
         assert_eq!(a.alloc(16), 32);
+    }
+
+    #[test]
+    fn trim_drops_only_free_rows_above_keep() {
+        let mut a = RowAlloc::new(16);
+        a.alloc(10);
+        let big = a.alloc(40); // rows 1..4
+        a.free(big, 40);
+        a.trim(2);
+        assert_eq!(a.height(), 2, "row 1 is below keep");
+        let mut b = RowAlloc::new(16);
+        let x = b.alloc(10);
+        b.alloc(10);
+        b.free(x, 10);
+        b.trim(0);
+        assert_eq!(b.height(), 2, "a used row stops the trim");
     }
 }

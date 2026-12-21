@@ -27,14 +27,21 @@ fn atlas(glyphs: u32, curves: usize) -> SluggerAtlas {
     atlas
 }
 
-/// A synced packer and its atlas, then `n` glyphs replaced by new keys.
-fn replaced(n: u32) -> (Packer, SluggerAtlas) {
+/// A synced packer and its atlas, then `n` changes: `same_key` re-inserts
+/// existing keys with new outlines, otherwise `n` keys are evicted and `n`
+/// new keys added.
+fn changed(n: u32, same_key: bool) -> (Packer, SluggerAtlas) {
     let mut p = Packer::new();
     let mut a = atlas(10_000, 24);
     p.sync(&a).unwrap();
     for g in 0..n {
-        a.evict(GlyphKey { font: FontId(g % 10), glyph: g });
-        a.insert(GlyphKey { font: FontId(99), glyph: g }, shapes::wobbly(24, g + 50_000));
+        let old = GlyphKey { font: FontId(g % 10), glyph: g };
+        if same_key {
+            a.insert(old, shapes::wobbly(24, g + 50_000));
+        } else {
+            a.evict(old);
+            a.insert(GlyphKey { font: FontId(99), glyph: g }, shapes::wobbly(24, g + 50_000));
+        }
     }
     (p, a)
 }
@@ -83,18 +90,20 @@ fn packing(c: &mut Criterion) {
             b.iter_batched_ref(Packer::new, |p| black_box(p).sync(black_box(&a)).unwrap(), BatchSize::LargeInput)
         });
     }
-    for n in [10u32, 100] {
-        let (mut p, a) = replaced(n);
-        let u = p.sync(&a).unwrap();
-        assert!(!u.curve_rows.is_empty() && !u.band_rows.is_empty(), "{n} replacements reported nothing");
-        group.throughput(Throughput::Elements(n as u64));
-        group.bench_function(format!("replace_{n}_glyphs"), |b| {
-            b.iter_batched_ref(
-                || replaced(n),
-                |(p, a)| black_box(p).sync(black_box(&*a)).unwrap(),
-                BatchSize::LargeInput,
-            )
-        });
+    for (label, same_key) in [("evict_add_new_keys", false), ("replace_same_key", true)] {
+        for n in [10u32, 100] {
+            let (mut p, a) = changed(n, same_key);
+            let u = p.sync(&a).unwrap();
+            assert!(!u.curve_rows.is_empty() && !u.band_rows.is_empty(), "{label} {n} reported nothing");
+            group.throughput(Throughput::Elements(n as u64));
+            group.bench_function(format!("{label}_{n}"), |b| {
+                b.iter_batched_ref(
+                    || changed(n, same_key),
+                    |(p, a)| black_box(p).sync(black_box(&*a)).unwrap(),
+                    BatchSize::LargeInput,
+                )
+            });
+        }
     }
     group.finish();
 }

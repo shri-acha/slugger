@@ -5,7 +5,7 @@ mod common;
 
 use common::check::{Uploader, check_glyph, check_glyph_grid, coverage_samples, decode_glyph};
 use common::{key, shapes};
-use slugger_core::{Curve, GlyphCache, GlyphKey, GlyphOutline};
+use slugger_core::{GlyphCache, GlyphKey, GlyphOutline};
 use slugger_slug::{PackError, PackUpdate, Packer, SluggerAtlas, pack};
 
 fn filled(n: u32) -> SluggerAtlas {
@@ -47,8 +47,7 @@ fn too_large() -> GlyphOutline {
     shapes::outline(curves)
 }
 
-/// Same keys inserted in the same order, so keys and serials match, but every
-/// outline differs.
+/// Keys inserted in order with outlines chosen by `seed`.
 fn twin(n: u32, seed: u32) -> SluggerAtlas {
     let mut atlas = SluggerAtlas::new();
     for g in 0..n {
@@ -168,50 +167,7 @@ fn glyph_larger_than_a_row_packs_renders_and_frees_its_rows() {
     assert_matches_fresh_pack(&atlas, &packer);
 }
 
-/// Regression: sync trusted serials, so editing a public curve in place (same
-/// length, same serial) left the old curve in the textures.
-#[test]
-fn direct_curve_edit_is_repacked() {
-    let mut atlas = filled(200);
-    let mut packer = Packer::new();
-    let mut up = Uploader::default();
-    sync_checked(&mut packer, &atlas, &mut up, "first");
-    let r = curves_of(&atlas, key(3, 3));
-    atlas.curves[r.start + 1].points[1][0] += 0.125;
-    let u = sync_checked(&mut packer, &atlas, &mut up, "curve edit");
-    assert!(!u.curve_rows.is_empty());
-}
-
-/// 1-ulp edits, below `f16` precision. Band split and sort read the `f32`
-/// curves, so the packer compares exact bits; either way the result must match.
-#[test]
-fn tiny_direct_curve_edit_is_repacked() {
-    let mut atlas = filled(50);
-    let mut packer = Packer::new();
-    let mut up = Uploader::default();
-    sync_checked(&mut packer, &atlas, &mut up, "first");
-    for g in 0..50 {
-        let r = curves_of(&atlas, key(g % 5, g));
-        let p = &mut atlas.curves[r.start].points[0][1];
-        *p = f32::from_bits(p.to_bits() + 1);
-    }
-    sync_checked(&mut packer, &atlas, &mut up, "1-ulp edits");
-}
-
-#[test]
-fn direct_bounds_edit_is_repacked() {
-    let mut atlas = filled(200);
-    let mut packer = Packer::new();
-    let mut up = Uploader::default();
-    sync_checked(&mut packer, &atlas, &mut up, "first");
-    let h = atlas.get(key(1, 6)).unwrap();
-    atlas.glyphs[h as usize].bounds[2] += 0.25;
-    let u = sync_checked(&mut packer, &atlas, &mut up, "bounds edit");
-    assert!(!u.band_rows.is_empty());
-}
-
-/// A serial edit changes no packing input: the result must stay correct
-/// whether or not the glyph is repacked.
+/// A different serial under the same key repacks the glyph (base contract).
 #[test]
 fn direct_serial_edit_stays_correct() {
     let mut atlas = filled(100);
@@ -293,37 +249,6 @@ fn empty_transitions() {
     sync_checked(&mut packer, &SluggerAtlas::new(), &mut up, "other empty atlas");
 }
 
-/// Regression: serials count per atlas, so two atlases built the same way have
-/// the same keys and serials. Switching sources kept the first one's glyphs.
-#[test]
-fn switching_between_atlases_with_equal_keys_and_serials() {
-    let (a, b) = (twin(150, 1), twin(150, 2));
-    for k in 0..150 {
-        let (ha, hb) = (a.get(key(0, k)).unwrap(), b.get(key(0, k)).unwrap());
-        assert_eq!(a.entry(ha).serial, b.entry(hb).serial);
-    }
-    let mut packer = Packer::new();
-    let mut up = Uploader::default();
-    sync_checked(&mut packer, &a, &mut up, "A");
-    sync_checked(&mut packer, &b, &mut up, "A->B");
-    sync_checked(&mut packer, &a, &mut up, "A->B->A");
-}
-
-/// The same address holding other contents: a swap, then a replacement.
-#[test]
-fn swap_and_replace_at_the_same_address() {
-    let mut a = twin(80, 3);
-    let mut b = twin(80, 4);
-    let mut packer = Packer::new();
-    let mut up = Uploader::default();
-    sync_checked(&mut packer, &a, &mut up, "a");
-    std::mem::swap(&mut a, &mut b);
-    sync_checked(&mut packer, &a, &mut up, "after swap");
-    a = twin(80, 3);
-    sync_checked(&mut packer, &a, &mut up, "after replace");
-    drop(b);
-}
-
 #[test]
 fn two_packers_track_one_atlas_independently() {
     let mut atlas = filled(300);
@@ -333,8 +258,7 @@ fn two_packers_track_one_atlas_independently() {
     atlas.insert(key(7, 1), shapes::star());
     sync_checked(&mut p1, &atlas, &mut u1, "p1 second");
     sync_checked(&mut p2, &atlas, &mut u2, "p2 first");
-    let r = curves_of(&atlas, key(7, 1));
-    atlas.curves[r.start].points[1][1] -= 0.05;
+    atlas.insert(key(7, 1), shapes::donut());
     atlas.evict(key(0, 0));
     sync_checked(&mut p2, &atlas, &mut u2, "p2 second");
     sync_checked(&mut p1, &atlas, &mut u1, "p1 third");
@@ -370,7 +294,11 @@ fn error_after_partial_progress_then_retry_then_repair() {
 #[test]
 fn error_then_return_to_previous_source() {
     let a = twin(100, 5);
-    let mut b = twin(100, 6);
+    // other keys: sync tells sources apart by key set and serial only
+    let mut b = SluggerAtlas::new();
+    for g in 0..100 {
+        b.insert(key(3, g), shapes::wobbly(6, g));
+    }
     // packed before the bad glyph fails, and not part of A
     for g in 0..300 {
         b.insert(key(2, g), shapes::wobbly(20, g));
@@ -402,14 +330,108 @@ fn uploader_applying_only_reported_rows_stays_in_step() {
                 atlas.insert(key(g % 5, g), shapes::wobbly(3 + (g + round) as usize % 40, g + round));
             }
         }
-        if round % 4 == 1 {
-            let r = curves_of(&atlas, *atlas.glyphs.iter().map(|e| &e.key).find(|k| atlas.get(**k).is_some()).unwrap());
-            atlas.curves[r.start].points[2] = [0.3, 0.3];
-        }
         if round == 6 {
             atlas.insert(key(77, 0), shapes::outline(shapes::circle_curves([0.5, 0.5], 0.4, 6000, false)));
         }
         sync_checked(&mut packer, &atlas, &mut up, &format!("round {round}"));
     }
-    let _ = Curve { points: [[0.0; 2]; 3] };
+}
+
+/// Documented limit: `sync` cannot see an in-place edit of `curves` or
+/// `bounds` that keeps the serial, nor a swap to another atlas with the same
+/// keys and serials. The documented recoveries give exact results:
+/// re-`insert` the edited glyph, or start a fresh packer with a full upload.
+/// (`TrackedAtlas` covers these cases without either; see tracked_sync.rs.)
+#[test]
+fn untracked_edits_recover_by_reinsert_or_fresh_packer() {
+    let mut atlas = filled(200);
+    let mut packer = Packer::new();
+    let mut up = Uploader::default();
+    sync_checked(&mut packer, &atlas, &mut up, "first");
+    // edit in place, then re-insert what is now there: a new serial
+    let k = key(3, 3);
+    let r = curves_of(&atlas, k);
+    atlas.curves[r.start + 1].points[1][0] += 0.125;
+    let e = atlas.entry(atlas.get(k).unwrap());
+    let edited = GlyphOutline { curves: atlas.curves[r.clone()].to_vec(), bounds: e.bounds, advance: e.advance_width };
+    atlas.insert(k, edited);
+    assert!(!sync_checked(&mut packer, &atlas, &mut up, "re-inserted").is_empty());
+
+    // bounds edit and a swap to an atlas with equal keys and serials: a fresh
+    // packer and a full upload
+    let h = atlas.get(key(1, 6)).unwrap();
+    atlas.glyphs[h as usize].bounds[2] += 0.25;
+    let mut fresh = Packer::new();
+    let mut up = Uploader::default();
+    assert!(sync_checked(&mut fresh, &atlas, &mut up, "fresh packer after bounds edit").grew);
+    let (a, b) = (twin(150, 1), twin(150, 2));
+    let mut pa = Packer::new();
+    sync_checked(&mut pa, &a, &mut Uploader::default(), "A");
+    sync_checked(&mut Packer::new(), &b, &mut Uploader::default(), "B with a fresh packer");
+}
+
+/// Regression (80fab93): a failed glyph's multi-row allocation is always
+/// appended; freeing it left the height behind, the next success materialized
+/// it, and every retry appended more.
+#[test]
+fn repeated_too_large_on_an_empty_atlas_leaves_no_height() {
+    let run = |failures: usize| {
+        let mut atlas = SluggerAtlas::new();
+        atlas.insert(key(9, 0), too_large());
+        let mut packer = Packer::new();
+        let mut up = Uploader::default();
+        for _ in 0..failures {
+            assert_eq!(packer.sync(&atlas), Err(PackError::TooLarge));
+        }
+        atlas.evict(key(9, 0));
+        let u = sync_checked(&mut packer, &atlas, &mut up, "after failures");
+        let empty = (u, packer.packed().curve_height(), packer.packed().band_height());
+        // a valid glyph needing several rows lands where a fresh packer puts it,
+        // not above rows the failures had appended
+        atlas.insert(key(7, 7), shapes::outline(shapes::circle_curves([0.5, 0.5], 0.4, 5000, false)));
+        sync_checked(&mut packer, &atlas, &mut up, "multi-row after failures");
+        (empty, packer.packed().curve_height(), packer.packed().band_height())
+    };
+    let once = run(1);
+    let many = run(6);
+    let mut big = SluggerAtlas::new();
+    big.insert(key(7, 7), shapes::outline(shapes::circle_curves([0.5, 0.5], 0.4, 5000, false)));
+    let fresh = pack(&big).unwrap();
+    assert_eq!(once.0, (PackUpdate::default(), 0, 0), "one failure");
+    assert_eq!((once.1, once.2), (fresh.curve_height(), fresh.band_height()), "one failure left height");
+    assert_eq!(many, once, "retries accumulated height");
+}
+
+/// Retries after partial progress report the progress once and add no height
+/// per retry.
+#[test]
+fn retries_after_partial_progress_do_not_accumulate() {
+    let heights = |retries: usize| {
+        let mut atlas = filled(30);
+        let mut packer = Packer::new();
+        let mut up = Uploader::default();
+        sync_checked(&mut packer, &atlas, &mut up, "first");
+        for g in 0..50 {
+            atlas.insert(key(8, g), shapes::wobbly(24, g));
+        }
+        atlas.insert(key(9, 0), too_large());
+        for _ in 0..retries {
+            assert_eq!(packer.sync(&atlas), Err(PackError::TooLarge));
+        }
+        atlas.evict(key(9, 0));
+        sync_checked(&mut packer, &atlas, &mut up, "repaired");
+        (packer.packed().curve_height(), packer.packed().band_height())
+    };
+    let fresh = {
+        let mut atlas = filled(30);
+        let mut p = Packer::new();
+        p.sync(&atlas).unwrap();
+        for g in 0..50 {
+            atlas.insert(key(8, g), shapes::wobbly(24, g));
+        }
+        p.sync(&atlas).unwrap();
+        (p.packed().curve_height(), p.packed().band_height())
+    };
+    assert_eq!(heights(1), fresh);
+    assert_eq!(heights(5), fresh);
 }

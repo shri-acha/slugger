@@ -11,7 +11,7 @@
 // the shader expects a packed structure which can be represented as list of bytes
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 use slugger_core::{Curve, GlyphCache, GlyphKey, GlyphOutline};
 
@@ -73,7 +73,8 @@ pub struct SluggerAtlas {
     free_entries: Vec<u32>,
     /// `curves` ranges freed by eviction
     free_curves: FreeList,
-    next_serial: u64,
+    /// last serial handed out by `insert`
+    pub(crate) next_serial: u64,
 }
 
 impl SluggerAtlas {
@@ -136,7 +137,8 @@ impl GlyphCache for SluggerAtlas {
         let curve_start = self.alloc_curves(curve_count);
         self.curves[curve_start..curve_start + curve_count].copy_from_slice(&outline.curves);
 
-        self.next_serial += 1;
+        // never wrap: a reused serial could look like the glyph it replaced
+        self.next_serial = self.next_serial.checked_add(1).expect("SluggerAtlas serials exhausted");
         let entry = GlyphEntry {
             bounds: outline.bounds,
             band_start: 0,
@@ -174,12 +176,20 @@ impl GlyphCache for SluggerAtlas {
 }
 
 /// Next source id. Ids are never reused, so a packer's memory of one source
-/// can never match another, wherever either lives.
-static NEXT_SOURCE: AtomicU64 = AtomicU64::new(1);
+/// can never match another, wherever either lives. Touched once per new
+/// `TrackedAtlas` or revision rollover, never per change. Targets without
+/// 64-bit atomics count with `usize` and panic rather than reuse an id.
+#[cfg(target_has_atomic = "64")]
+static NEXT_SOURCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+#[cfg(not(target_has_atomic = "64"))]
+static NEXT_SOURCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
+// the cast is needed where the counter is a `usize`
+#[allow(clippy::unnecessary_cast)]
 fn new_source() -> u64 {
     NEXT_SOURCE
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+        .map(|v| v as u64)
         .expect("TrackedAtlas source ids exhausted")
 }
 
@@ -194,6 +204,14 @@ fn new_source() -> u64 {
 /// a revision that advances on insert, replacement, successful eviction and
 /// every `atlas_mut`. A packer remembers the id and revision of its last
 /// successful sync; when both still match, nothing can have changed.
+///
+/// Changes through `atlas_mut` (and atlases brought in with `From`) may do
+/// anything the public fields allow, including editing serials, as long as
+/// the atlas stays well formed: every index entry points at a slot in
+/// `glyphs` whose `curve_start..curve_start + curve_count` lies inside
+/// `curves`, and live glyphs' curve ranges do not overlap each other or the
+/// atlas's free space. A malformed atlas makes syncs panic, as it does for a
+/// plain `SluggerAtlas`.
 ///
 /// [`Packer::sync_tracked`]: crate::Packer::sync_tracked
 pub struct TrackedAtlas {
@@ -235,8 +253,7 @@ impl TrackedAtlas {
 
     /// Lends the atlas out for arbitrary changes. The next
     /// [`Packer::sync_tracked`](crate::Packer::sync_tracked) of every packer
-    /// then checks the whole atlas, as [`Packer::sync`](crate::Packer::sync)
-    /// does, even if nothing was written.
+    /// then repacks the whole atlas, even if nothing was written.
     pub fn atlas_mut(&mut self) -> &mut SluggerAtlas {
         // before lending, so a panic or early return while lent is covered
         self.advance();
